@@ -1,0 +1,10 @@
+.jd-imagery { padding: 1rem; margin-block: 1rem; border: 1px solid var(--color-border); border-radius: 12px; background: var(--color-surface); color: var(--color-text-main); }
+.jd-imagery h3 { color: var(--color-primary-dark); }
+.jd-imagery p, .jd-imagery small { color: var(--color-text-muted); }
+.jd-imagery fieldset { display:flex; align-items:flex-end; flex-wrap:wrap; gap:.65rem; border:0; padding:0; margin:.75rem 0; min-width:0; }
+.jd-imagery label { display:grid; gap:.25rem; max-width:100%; font-weight:600; }
+.jd-imagery input, .jd-imagery select { font:inherit; max-width:100%; padding:.45rem; border:1px solid var(--color-border); border-radius:6px; background:var(--color-surface); color:inherit; }
+.jd-captures { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.75rem; }
+.jd-captures figure { margin:0; min-width:0; }
+.jd-captures img { display:block; width:100%; border-radius:8px; margin:.4rem 0; }
+@media(max-width:540px) { .jd-captures { grid-template-columns:1fr; } }
