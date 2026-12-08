@@ -39,13 +39,16 @@ app.add_middleware(
 
 try:
     from app.api.indices import router as indices_router
+    from app.api.satellite import router as satellite_router
 except ImportError:
     from backend.app.api.indices import router as indices_router
+    from backend.app.api.satellite import router as satellite_router
 
 # ---------------------------------------------------------------------------
 # Routers
 # ---------------------------------------------------------------------------
 app.include_router(indices_router)
+app.include_router(satellite_router)
 
 
 import base64

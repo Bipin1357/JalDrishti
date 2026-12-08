@@ -7,9 +7,11 @@ from pydantic import BaseModel, Field
 try:
     from app.core.supabase import supabase
     from app.api.indices import router as indices_router
+    from app.api.satellite import router as satellite_router
 except ImportError:
     from backend.app.core.supabase import supabase
     from backend.app.api.indices import router as indices_router
+    from backend.app.api.satellite import router as satellite_router
 
 app = FastAPI(
     title="JalDrishti - Integrated Watershed Monitoring API",
@@ -45,6 +47,7 @@ app.add_middleware(
 # Routers
 # ---------------------------------------------------------------------------
 app.include_router(indices_router)
+app.include_router(satellite_router)
 
 
 import base64

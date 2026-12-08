@@ -1,11 +1,11 @@
 import React from 'react';
 
 const navItems = [
-  { id: 'dashboard', label: 'Dashboard', icon: '📊' },
-  { id: 'evidence', label: 'Evidence Form', icon: '📷' },
-  { id: 'map', label: 'Geo Map', icon: '🗺️' },
-  { id: 'analysis', label: 'CV Analysis', icon: '🧠' },
-  { id: 'reports', label: 'Village Reports', icon: '📑' },
+  { id: 'dashboard', label: 'Dashboard' },
+  { id: 'evidence', label: 'Evidence Form' },
+  { id: 'map', label: 'Geo Map' },
+  { id: 'analysis', label: 'CV Analysis' },
+  { id: 'reports', label: 'Village Reports' },
 ];
 
 export default function Header({ currentPage, onNavigate, isBackendOnline }) {
@@ -50,7 +50,6 @@ export default function Header({ currentPage, onNavigate, isBackendOnline }) {
               className={`nav-tab ${currentPage === item.id ? 'active' : ''}`}
               onClick={() => onNavigate(item.id)}
             >
-              <span>{item.icon}</span>
               <span>{item.label}</span>
             </button>
           ))}

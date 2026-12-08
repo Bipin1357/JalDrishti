@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import Header from './components/Header';
+import SatelliteComparePanel from './components/SatelliteComparePanel';
 
 // In development: API_BASE is '' so requests use Vite dev server proxy (:5501 -> :8000)
 // In production (Vercel): API_BASE uses VITE_API_BASE_URL pointing to the deployed FastAPI backend
@@ -611,6 +612,8 @@ export default function App() {
             loading={indicesLoading}
             error={indicesError}
             onRetry={() => loadIndices(true)}
+            gps={formData.gps}
+            onUpdateGps={(newGps) => setFormData((prev) => ({ ...prev, gps: newGps }))}
           />
         )}
 
@@ -790,8 +793,8 @@ function EvidencePage({ formData, setFormData, onSubmit, isSubmitting, onNavigat
   };
 
   return (
-    <section className="split-layout">
-      <div className="panel">
+    <section className="page-grid">
+      <div className="panel" style={{ maxWidth: '780px', width: '100%', margin: '0 auto' }}>
         <span className="eyebrow">Field Worker Evidence Collection</span>
         <h1>Add Ground Proof</h1>
         <p className="muted-copy">
@@ -948,43 +951,6 @@ function EvidencePage({ formData, setFormData, onSubmit, isSubmitting, onNavigat
           </button>
         </form>
       </div>
-
-      <aside className="panel help-panel">
-        <span className="eyebrow">API Payload Inspector</span>
-        <h2>Live Submission Preview</h2>
-        <p>
-          Every submission triggers our FastAPI pipeline, generating automated Laplacian blur detection,
-          asset detection scoring, and watershed database registration.
-        </p>
-
-        <pre>
-          {JSON.stringify(
-            {
-              village: formData.village || 'Rampur',
-              assetType: formData.assetType,
-              assetId: formData.assetId || 'North Nala Check Dam 4',
-              observation: formData.observation || 'Masonry barrier intact.',
-              photoName: formData.photoName || 'check_dam_rampur_04.jpg',
-              gps: formData.gps || '24.5748, 80.8321',
-              cvPipeline: {
-                blurLaplacianFilter: formData.blurScore !== undefined
-                  ? `${formData.blurScore} (${formData.isBlurry ? 'REJECTED: Blurry' : formData.isSmudged ? 'REJECTED: Lens Smudge' : 'PASS: Sharp'})`
-                  : 'Pass (>100 threshold)',
-                smudgeFilter: formData.isSmudged ? 'REJECTED (Foggy lens zones detected)' : 'PASS (Clean optics)',
-                detectionTarget: formData.assetType,
-                expectedResolution: '1920x1080',
-              },
-            },
-            null,
-            2
-          )}
-        </pre>
-
-        <div className="cv-pipeline-badge">
-          <span>🧠</span>
-          <span>FastAPI + YOLOv11 + Earth Engine NDVI Ready</span>
-        </div>
-      </aside>
     </section>
   );
 }
@@ -1010,6 +976,9 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
   });
 
   const [selectedPoint, setSelectedPoint] = useState(null);
+  const [mapSatSnapshot, setMapSatSnapshot] = useState(null);
+  const [mapSatLoading, setMapSatLoading] = useState(false);
+  const [mapSatError, setMapSatError] = useState('');
   const [eeStatus, setEeStatus] = useState({
     installed: true,
     initialized: false,
@@ -1409,6 +1378,29 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
 
   const [activeLat, activeLng] = parseGpsCoordinates(formData?.gps);
 
+  const fetchMapLocationImagery = async () => {
+    setMapSatLoading(true);
+    setMapSatError('');
+    try {
+      const params = new URLSearchParams({
+        lat: String(activeLat),
+        lng: String(activeLng),
+        before_date: '2019-09-18',
+        after_date: '2025-02-15',
+        provider: 'both',
+        radius_km: '1.5',
+      });
+      const res = await fetch(`${API_BASE}/api/satellite/compare?${params.toString()}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      setMapSatSnapshot(data);
+    } catch (err) {
+      setMapSatError(err.message || 'Unable to fetch location imagery.');
+    } finally {
+      setMapSatLoading(false);
+    }
+  };
+
   return (
     <section className="split-layout map-layout">
       <div className="panel map-panel">
@@ -1586,6 +1578,64 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
             <strong>{eeTelemetry?.elevation_meters || 302}m ASL</strong>
           </div>
         </div>
+
+        {/* Location-Based Satellite Fetch Action Bar */}
+        <div className="gis-presets-bar" style={{ justifyContent: 'space-between', marginTop: '0.85rem' }}>
+          <div>
+            <strong>🛰️ Location Satellite Imagery ({activeLat.toFixed(4)}, {activeLng.toFixed(4)}):</strong>{' '}
+            <span style={{ color: '#475569' }}>Sentinel-2 L2A &amp; Esri Wayback</span>
+          </div>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="secondary-action"
+              style={{ fontSize: '0.8rem', padding: '0.4rem 0.9rem' }}
+              disabled={mapSatLoading}
+              onClick={fetchMapLocationImagery}
+            >
+              {mapSatLoading ? '⏳ Fetching...' : '🛰️ Fetch Before/After Here'}
+            </button>
+            <button
+              type="button"
+              className="primary-action"
+              style={{ fontSize: '0.8rem', padding: '0.4rem 0.9rem' }}
+              onClick={() => onNavigate && onNavigate('analysis')}
+            >
+              ⚖️ Open Full Comparator
+            </button>
+          </div>
+        </div>
+
+        {mapSatError && (
+          <div className="status-pill needs-review" style={{ marginTop: '0.6rem' }}>
+            ⚠️ {mapSatError}
+          </div>
+        )}
+
+        {mapSatSnapshot?.providers && (
+          <div className="map-sat-preview-grid">
+            {Object.values(mapSatSnapshot.providers).map((prov) => (
+              <div key={prov.provider} className="map-sat-preview-card">
+                <div className="map-sat-preview-header">
+                  <strong>{prov.providerName}</strong>
+                  <span>
+                    {prov.before.acquisitionDate} → {prov.after.acquisitionDate}
+                  </span>
+                </div>
+                <div className="map-sat-preview-imgs">
+                  <div>
+                    <img src={prov.before.imageDataUrl} alt={`Before ${prov.before.acquisitionDate}`} />
+                    <small>Before ({prov.before.acquisitionDate})</small>
+                  </div>
+                  <div>
+                    <img src={prov.after.imageDataUrl} alt={`After ${prov.after.acquisitionDate}`} />
+                    <small>After ({prov.after.acquisitionDate})</small>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="panel">
@@ -1622,14 +1672,35 @@ function AnalysisPage({
   loading = false,
   error = '',
   onRetry = () => { },
+  gps,
+  onUpdateGps,
 }) {
-  console.log('[AnalysisPage Render] Props:', {
-    hasIndexData: !!indexData,
-    loading,
-    error,
-    ndviAfterMean: indexData?.ndvi?.after?.mean,
-    ndwiAfterMean: indexData?.ndwi?.after?.mean,
-  });
+  const [liveSentinelData, setLiveSentinelData] = useState(null);
+
+  const handleSentinelTelemetry = (s2Provider) => {
+    if (!s2Provider?.before || !s2Provider?.after) return;
+    const bNdvi = s2Provider.before.ndvi || {};
+    const aNdvi = s2Provider.after.ndvi || {};
+    const bNdwi = s2Provider.before.ndwi || {};
+    const aNdwi = s2Provider.after.ndwi || {};
+    const delta = s2Provider.comparison?.spectralDelta || {};
+    const shape = [s2Provider.after.height || 512, s2Provider.after.width || 512];
+
+    setLiveSentinelData({
+      ndvi: {
+        before: { min: bNdvi.min, max: bNdvi.max, mean: bNdvi.mean, shape },
+        after: { min: aNdvi.min, max: aNdvi.max, mean: aNdvi.mean, shape },
+        change: { min: null, max: null, mean: delta.ndviChange ?? null, shape },
+      },
+      ndwi: {
+        before: { min: bNdwi.min, max: bNdwi.max, mean: bNdwi.mean, shape },
+        after: { min: aNdwi.min, max: aNdwi.max, mean: aNdwi.mean, shape },
+        change: { min: null, max: null, mean: delta.ndwiChange ?? null, shape },
+      },
+    });
+  };
+
+  const effectiveIndexData = indexData || liveSentinelData;
 
   const formatValue = (value, decimals = 5) => {
     if (value === null || value === undefined || isNaN(value)) {
@@ -1653,17 +1724,17 @@ function AnalysisPage({
     return ((after - before) / Math.abs(before)) * 100;
   };
 
-  const ndviPercentChange = indexData?.ndvi?.before?.mean != null && indexData?.ndvi?.after?.mean != null
+  const ndviPercentChange = effectiveIndexData?.ndvi?.before?.mean != null && effectiveIndexData?.ndvi?.after?.mean != null
     ? calculatePercentChange(
-      indexData.ndvi.before.mean,
-      indexData.ndvi.after.mean
+      effectiveIndexData.ndvi.before.mean,
+      effectiveIndexData.ndvi.after.mean
     )
     : null;
 
-  const ndwiPercentChange = indexData?.ndwi?.before?.mean != null && indexData?.ndwi?.after?.mean != null
+  const ndwiPercentChange = effectiveIndexData?.ndwi?.before?.mean != null && effectiveIndexData?.ndwi?.after?.mean != null
     ? calculatePercentChange(
-      indexData.ndwi.before.mean,
-      indexData.ndwi.after.mean
+      effectiveIndexData.ndwi.before.mean,
+      effectiveIndexData.ndwi.after.mean
     )
     : null;
 
@@ -1679,7 +1750,14 @@ function AnalysisPage({
         </p>
       </div>
 
-      {error && (
+      <SatelliteComparePanel
+        apiBase={API_BASE}
+        gps={gps}
+        onLocationChange={onUpdateGps}
+        onSentinelTelemetry={handleSentinelTelemetry}
+      />
+
+      {error && !effectiveIndexData && (
         <div
           className="status-pill needs-review"
           style={{
@@ -1719,11 +1797,11 @@ function AnalysisPage({
             <span className="status-pill verified">🌱 Sentinel-2</span>
           </div>
 
-          {loading ? (
+          {loading && !effectiveIndexData ? (
             <strong>Loading...</strong>
-          ) : indexData?.ndvi ? (
+          ) : effectiveIndexData?.ndvi ? (
             <>
-              <strong>{formatValue(indexData.ndvi.after.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndvi.after.mean)}</strong>
 
               <div className="progress-bar-wrap">
                 <div
@@ -1731,7 +1809,7 @@ function AnalysisPage({
                   style={{
                     width: `${Math.min(
                       Math.max(
-                        ((indexData.ndvi.after.mean + 1) / 2) * 100,
+                        ((effectiveIndexData.ndvi.after.mean + 1) / 2) * 100,
                         0
                       ),
                       100
@@ -1741,11 +1819,11 @@ function AnalysisPage({
               </div>
 
               <p>
-                <strong>Before:</strong> {formatValue(indexData.ndvi.before.mean)}
+                <strong>Before:</strong> {formatValue(effectiveIndexData.ndvi.before.mean)}
                 <br />
-                <strong>After:</strong> {formatValue(indexData.ndvi.after.mean)}
+                <strong>After:</strong> {formatValue(effectiveIndexData.ndvi.after.mean)}
                 <br />
-                <strong>Change:</strong> {formatValue(indexData.ndvi.change.mean)}
+                <strong>Change:</strong> {formatValue(effectiveIndexData.ndvi.change.mean)}
                 {ndviPercentChange !== null && (
                   <>
                     {' '}
@@ -1766,11 +1844,11 @@ function AnalysisPage({
             <span className="status-pill verified">💧 Sentinel-2</span>
           </div>
 
-          {loading ? (
+          {loading && !effectiveIndexData ? (
             <strong>Loading...</strong>
-          ) : indexData?.ndwi ? (
+          ) : effectiveIndexData?.ndwi ? (
             <>
-              <strong>{formatValue(indexData.ndwi.after.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndwi.after.mean)}</strong>
 
               <div className="progress-bar-wrap">
                 <div
@@ -1778,7 +1856,7 @@ function AnalysisPage({
                   style={{
                     width: `${Math.min(
                       Math.max(
-                        ((indexData.ndwi.after.mean + 1) / 2) * 100,
+                        ((effectiveIndexData.ndwi.after.mean + 1) / 2) * 100,
                         0
                       ),
                       100
@@ -1788,11 +1866,11 @@ function AnalysisPage({
               </div>
 
               <p>
-                <strong>Before:</strong> {formatValue(indexData.ndwi.before.mean)}
+                <strong>Before:</strong> {formatValue(effectiveIndexData.ndwi.before.mean)}
                 <br />
-                <strong>After:</strong> {formatValue(indexData.ndwi.after.mean)}
+                <strong>After:</strong> {formatValue(effectiveIndexData.ndwi.after.mean)}
                 <br />
-                <strong>Change:</strong> {formatValue(indexData.ndwi.change.mean)}
+                <strong>Change:</strong> {formatValue(effectiveIndexData.ndwi.change.mean)}
                 {ndwiPercentChange !== null && (
                   <>
                     {' '}
@@ -1813,19 +1891,19 @@ function AnalysisPage({
             <span className="status-pill verified">📡 Live</span>
           </div>
 
-          {loading ? (
+          {loading && !effectiveIndexData ? (
             <strong>Loading...</strong>
-          ) : indexData?.ndvi ? (
+          ) : effectiveIndexData?.ndvi ? (
             <>
-              <strong>{formatValue(indexData.ndvi.after.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndvi.after.mean)}</strong>
               <p>
-                <strong>Minimum:</strong> {formatValue(indexData.ndvi.after.min)}
+                <strong>Minimum:</strong> {formatValue(effectiveIndexData.ndvi.after.min)}
                 <br />
-                <strong>Maximum:</strong> {formatValue(indexData.ndvi.after.max)}
+                <strong>Maximum:</strong> {formatValue(effectiveIndexData.ndvi.after.max)}
                 <br />
-                <strong>Mean:</strong> {formatValue(indexData.ndvi.after.mean)}
+                <strong>Mean:</strong> {formatValue(effectiveIndexData.ndvi.after.mean)}
                 <br />
-                <strong>Raster:</strong> {indexData.ndvi.after.shape?.join(' × ')}
+                <strong>Raster:</strong> {effectiveIndexData.ndvi.after.shape?.join(' × ')}
               </p>
             </>
           ) : (
@@ -1839,19 +1917,19 @@ function AnalysisPage({
             <span className="status-pill verified">📡 Live</span>
           </div>
 
-          {loading ? (
+          {loading && !effectiveIndexData ? (
             <strong>Loading...</strong>
-          ) : indexData?.ndwi ? (
+          ) : effectiveIndexData?.ndwi ? (
             <>
-              <strong>{formatValue(indexData.ndwi.after.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndwi.after.mean)}</strong>
               <p>
-                <strong>Minimum:</strong> {formatValue(indexData.ndwi.after.min)}
+                <strong>Minimum:</strong> {formatValue(effectiveIndexData.ndwi.after.min)}
                 <br />
-                <strong>Maximum:</strong> {formatValue(indexData.ndwi.after.max)}
+                <strong>Maximum:</strong> {formatValue(effectiveIndexData.ndwi.after.max)}
                 <br />
-                <strong>Mean:</strong> {formatValue(indexData.ndwi.after.mean)}
+                <strong>Mean:</strong> {formatValue(effectiveIndexData.ndwi.after.mean)}
                 <br />
-                <strong>Raster:</strong> {indexData.ndwi.after.shape?.join(' × ')}
+                <strong>Raster:</strong> {effectiveIndexData.ndwi.after.shape?.join(' × ')}
               </p>
             </>
           ) : (
@@ -1860,7 +1938,7 @@ function AnalysisPage({
         </article>
       </div>
 
-      {indexData && (
+      {effectiveIndexData && (
         <div className="panel wide">
           <div className="panel-heading">
             <div>
@@ -1872,32 +1950,32 @@ function AnalysisPage({
           <div className="report-stats-strip">
             <div className="report-stat-item">
               <span>NDVI Before</span>
-              <strong>{formatValue(indexData.ndvi.before.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndvi.before.mean)}</strong>
             </div>
 
             <div className="report-stat-item">
               <span>NDVI After</span>
-              <strong>{formatValue(indexData.ndvi.after.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndvi.after.mean)}</strong>
             </div>
 
             <div className="report-stat-item">
               <span>NDVI Change</span>
-              <strong>{formatValue(indexData.ndvi.change.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndvi.change.mean)}</strong>
             </div>
 
             <div className="report-stat-item">
               <span>NDWI Before</span>
-              <strong>{formatValue(indexData.ndwi.before.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndwi.before.mean)}</strong>
             </div>
 
             <div className="report-stat-item">
               <span>NDWI After</span>
-              <strong>{formatValue(indexData.ndwi.after.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndwi.after.mean)}</strong>
             </div>
 
             <div className="report-stat-item">
               <span>NDWI Change</span>
-              <strong>{formatValue(indexData.ndwi.change.mean)}</strong>
+              <strong>{formatValue(effectiveIndexData.ndwi.change.mean)}</strong>
             </div>
           </div>
         </div>
