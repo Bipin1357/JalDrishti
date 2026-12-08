@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 function parseCoords(gpsStr) {
   if (!gpsStr) return [18.9186, 74.4172];
@@ -33,10 +33,48 @@ const QUICK_SITES = [
  */
 function BeforeAfterSlider({ beforeSrc, afterSrc, beforeLabel, afterLabel }) {
   const [splitPct, setSplitPct] = useState(50);
+  const [isDragging, setIsDragging] = useState(false);
+  const stageRef = useRef(null);
+
+  const updateSplitFromClientX = (clientX) => {
+    if (!stageRef.current) return;
+    const rect = stageRef.current.getBoundingClientRect();
+    if (!rect.width) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    setSplitPct(Math.round(Math.max(0, Math.min(100, pct))));
+  };
+
+  const handlePointerDown = (e) => {
+    setIsDragging(true);
+    if (e.currentTarget.setPointerCapture) {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if pointer capture is unsupported
+      }
+    }
+    updateSplitFromClientX(e.clientX);
+  };
+
+  const handlePointerMove = (e) => {
+    if (!isDragging) return;
+    updateSplitFromClientX(e.clientX);
+  };
+
+  const handlePointerUp = () => {
+    setIsDragging(false);
+  };
 
   return (
     <div className="sat-slider-wrap">
-      <div className="sat-slider-stage">
+      <div
+        ref={stageRef}
+        className="sat-slider-stage"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+      >
         <img src={afterSrc} alt={afterLabel} className="sat-slider-img" draggable={false} />
         <div
           className="sat-slider-before-layer"
@@ -71,17 +109,67 @@ function BeforeAfterSlider({ beforeSrc, afterSrc, beforeLabel, afterLabel }) {
   );
 }
 
+function IndexLegend({ mode }) {
+  if (mode === 'ndvi') {
+    return (
+      <div className="sat-legend">
+        <span><i style={{ background: '#195faa' }} /> Water (&lt;0)</span>
+        <span><i style={{ background: '#a57d5a' }} /> Bare Soil</span>
+        <span><i style={{ background: '#e1b94b' }} /> Sparse</span>
+        <span><i style={{ background: '#73c33c' }} /> Moderate Veg</span>
+        <span><i style={{ background: '#147d2d' }} /> Dense Canopy</span>
+      </div>
+    );
+  }
+  if (mode === 'ndwi') {
+    return (
+      <div className="sat-legend">
+        <span><i style={{ background: '#9b694b' }} /> Dry Land</span>
+        <span><i style={{ background: '#a5a091' }} /> Low Moisture</span>
+        <span><i style={{ background: '#8ccdd7' }} /> Moist Bank</span>
+        <span><i style={{ background: '#37a5eb' }} /> Shallow Water</span>
+        <span><i style={{ background: '#0f4bb9' }} /> Deep Water</span>
+      </div>
+    );
+  }
+  return (
+    <div className="sat-legend">
+      <span><i style={{ background: '#dc2d2d' }} /> Loss / Drying</span>
+      <span><i style={{ background: '#dcd7d2' }} /> Stable</span>
+      <span><i style={{ background: '#2d9114' }} /> Veg Gain</span>
+      <span><i style={{ background: '#0f55be' }} /> Water Gain</span>
+    </div>
+  );
+}
+
 /**
  * Renders comparison results for a single satellite API provider.
  */
 function ProviderComparisonCard({ data }) {
-  const [viewMode, setViewMode] = useState('slider'); // 'slider' | 'side' | 'heatmap' | 'ndvi'
+  const [viewMode, setViewMode] = useState('slider'); // 'slider' | 'side' | 'change' | 'ndvi' | 'ndwi'
   const { providerName, resolution, before, after, comparison } = data;
   const isSentinel = data.provider === 'sentinel2';
   const hasNdviImages = isSentinel && before?.ndviImageDataUrl && after?.ndviImageDataUrl;
+  const hasNdwiImages = isSentinel && before?.ndwiImageDataUrl && after?.ndwiImageDataUrl;
+  const spectralDelta = comparison?.spectralDelta;
+  const regions = comparison?.detectedRegions || [];
 
-  const beforeImg = viewMode === 'ndvi' && hasNdviImages ? before.ndviImageDataUrl : before.imageDataUrl;
-  const afterImg = viewMode === 'ndvi' && hasNdviImages ? after.ndviImageDataUrl : after.imageDataUrl;
+  const beforeImg =
+    viewMode === 'ndvi' && hasNdviImages
+      ? before.ndviImageDataUrl
+      : viewMode === 'ndwi' && hasNdwiImages
+        ? before.ndwiImageDataUrl
+        : before.imageDataUrl;
+
+  const afterImg =
+    viewMode === 'ndvi' && hasNdviImages
+      ? after.ndviImageDataUrl
+      : viewMode === 'ndwi' && hasNdwiImages
+        ? after.ndwiImageDataUrl
+        : after.imageDataUrl;
+
+  const afterCover = after?.coverBreakdown;
+  const beforeCover = before?.coverBreakdown;
 
   return (
     <article className="panel sat-provider-card">
@@ -96,7 +184,7 @@ function ProviderComparisonCard({ data }) {
             className={`sat-pill-btn ${viewMode === 'slider' ? 'active' : ''}`}
             onClick={() => setViewMode('slider')}
           >
-            Swipe Slider
+            Swipe
           </button>
           <button
             type="button"
@@ -107,10 +195,10 @@ function ProviderComparisonCard({ data }) {
           </button>
           <button
             type="button"
-            className={`sat-pill-btn ${viewMode === 'heatmap' ? 'active' : ''}`}
-            onClick={() => setViewMode('heatmap')}
+            className={`sat-pill-btn ${viewMode === 'change' ? 'active' : ''}`}
+            onClick={() => setViewMode('change')}
           >
-            Change Map
+            Change Detect
           </button>
           {hasNdviImages && (
             <button
@@ -118,25 +206,88 @@ function ProviderComparisonCard({ data }) {
               className={`sat-pill-btn ${viewMode === 'ndvi' ? 'active' : ''}`}
               onClick={() => setViewMode('ndvi')}
             >
-              NDVI Layer
+              NDVI
+            </button>
+          )}
+          {hasNdwiImages && (
+            <button
+              type="button"
+              className={`sat-pill-btn ${viewMode === 'ndwi' ? 'active' : ''}`}
+              onClick={() => setViewMode('ndwi')}
+            >
+              NDWI
             </button>
           )}
         </div>
       </div>
 
       {comparison?.sameSnapshot && (
-        <div className="status-pill needs-review" style={{ marginBottom: '0.75rem' }}>
+        <div className="status-pill needs-review" style={{ marginBottom: '0.5rem' }}>
           ℹ️ Both requested dates resolved to the same archive snapshot ({before.acquisitionDate}). Try widening the date span.
         </div>
       )}
 
-      {(viewMode === 'slider' || viewMode === 'ndvi') && (
-        <BeforeAfterSlider
-          beforeSrc={beforeImg}
-          afterSrc={afterImg}
-          beforeLabel={before.acquisitionDate}
-          afterLabel={after.acquisitionDate}
-        />
+      {spectralDelta?.changeClassification && (
+        <div className="sat-classification-bar">
+          <span className="status-pill verified">🛰️ {spectralDelta.changeClassification}</span>
+          <span className="sat-severity-pill">
+            Change Severity: <strong>{comparison.changeSeverity || 'Moderate'}</strong>
+          </span>
+        </div>
+      )}
+
+      {!spectralDelta && comparison?.changeSeverity && (
+        <div className="sat-classification-bar">
+          <span className="sat-severity-pill">
+            Visual Change Severity: <strong>{comparison.changeSeverity}</strong> ({regions.length} hotspot{regions.length === 1 ? '' : 's'})
+          </span>
+        </div>
+      )}
+
+      {(viewMode === 'slider' || viewMode === 'ndvi' || viewMode === 'ndwi') && (
+        <>
+          <BeforeAfterSlider
+            beforeSrc={beforeImg}
+            afterSrc={afterImg}
+            beforeLabel={before.acquisitionDate}
+            afterLabel={after.acquisitionDate}
+          />
+          {viewMode === 'ndvi' && <IndexLegend mode="ndvi" />}
+          {viewMode === 'ndwi' && <IndexLegend mode="ndwi" />}
+        </>
+      )}
+
+      {(viewMode === 'ndvi' || viewMode === 'ndwi') && spectralDelta && (
+        <div className="sat-delta-panel">
+          <div className="sat-side-grid">
+            <div className="sat-frame">
+              <img
+                src={
+                  viewMode === 'ndvi'
+                    ? spectralDelta.ndviChangeImageDataUrl || after.ndviImageDataUrl
+                    : spectralDelta.ndwiChangeImageDataUrl || after.ndwiImageDataUrl
+                }
+                alt={`${viewMode.toUpperCase()} temporal change map`}
+              />
+              <div className="sat-frame-caption">
+                <strong>{viewMode === 'ndvi' ? 'ΔNDVI Vegetation Change' : 'ΔNDWI Surface Water Change'}</strong>
+                <span>
+                  {viewMode === 'ndvi'
+                    ? `+${spectralDelta.vegetationGainPct ?? 0}% gain / -${spectralDelta.vegetationLossPct ?? 0}% loss`
+                    : `+${spectralDelta.waterGainPct ?? 0}% gain / -${spectralDelta.waterLossPct ?? 0}% loss`}
+                </span>
+              </div>
+            </div>
+            <div className="sat-frame">
+              <img src={after.imageDataUrl} alt={`True color ${after.acquisitionDate}`} />
+              <div className="sat-frame-caption">
+                <strong>True Color Reference ({after.acquisitionDate})</strong>
+                <span>Mean {viewMode.toUpperCase()}: {viewMode === 'ndvi' ? spectralDelta.ndviAfter : spectralDelta.ndwiAfter}</span>
+              </div>
+            </div>
+          </div>
+          <IndexLegend mode="delta" />
+        </div>
       )}
 
       {viewMode === 'side' && (
@@ -158,21 +309,53 @@ function ProviderComparisonCard({ data }) {
         </div>
       )}
 
-      {viewMode === 'heatmap' && (
-        <div className="sat-side-grid">
-          <div className="sat-frame">
-            <img src={comparison.changeHeatmapDataUrl} alt="Visual change heatmap" />
-            <div className="sat-frame-caption">
-              <strong>Detected Surface Change Overlay</strong>
-              <span>Brighter zones = higher change</span>
+      {viewMode === 'change' && (
+        <div className="sat-delta-panel">
+          <div className="sat-side-grid">
+            <div className="sat-frame">
+              <img
+                src={comparison.changeOverlayDataUrl || comparison.changeHeatmapDataUrl}
+                alt="Detected change hotspot regions"
+              />
+              <div className="sat-frame-caption">
+                <strong>Detected Change Hotspots ({regions.length})</strong>
+                <span>Structural edge Δ: {comparison.structuralChangePct ?? 0}%</span>
+              </div>
+            </div>
+            <div className="sat-frame">
+              <img src={comparison.changeHeatmapDataUrl} alt="Visual change intensity heatmap" />
+              <div className="sat-frame-caption">
+                <strong>Illumination-Normalized Heatmap</strong>
+                <span>{comparison.significantChangeAreaPct}% changed</span>
+              </div>
             </div>
           </div>
-          <div className="sat-frame">
-            <img src={after.imageDataUrl} alt={`After ${after.acquisitionDate}`} />
-            <div className="sat-frame-caption">
-              <strong>Reference After ({after.acquisitionDate})</strong>
-              <span>{after.width}×{after.height}px</span>
+          {regions.length > 0 && (
+            <div className="sat-hotspot-list">
+              {regions.map((reg) => (
+                <span key={reg.id} className="sat-hotspot-chip">
+                  Zone #{reg.id}: <strong>{reg.areaPct}%</strong> area · {reg.intensity}% intensity
+                </span>
+              ))}
             </div>
+          )}
+        </div>
+      )}
+
+      {afterCover && (
+        <div className="sat-cover-strip">
+          <div className="sat-cover-bar" title="After-period land & water cover distribution">
+            <span style={{ width: `${afterCover.waterSurfacePct}%`, background: '#0284c7' }} />
+            <span style={{ width: `${afterCover.moistZonePct}%`, background: '#38bdf8' }} />
+            <span style={{ width: `${afterCover.denseVegetationPct}%`, background: '#15803d' }} />
+            <span style={{ width: `${afterCover.moderateVegetationPct}%`, background: '#4ade80' }} />
+            <span style={{ width: `${afterCover.barrenSoilPct}%`, background: '#cbd5e1' }} />
+          </div>
+          <div className="sat-cover-labels">
+            <span>💧 Water: <strong>{afterCover.waterSurfacePct}%</strong>{beforeCover ? ` (was ${beforeCover.waterSurfacePct}%)` : ''}</span>
+            <span>🌿 Dense Veg: <strong>{afterCover.denseVegetationPct}%</strong>{beforeCover ? ` (was ${beforeCover.denseVegetationPct}%)` : ''}</span>
+            <span>🌱 Mod Veg: <strong>{afterCover.moderateVegetationPct}%</strong></span>
+            <span>🏜️ Barren: <strong>{afterCover.barrenSoilPct}%</strong></span>
           </div>
         </div>
       )}
@@ -191,29 +374,27 @@ function ProviderComparisonCard({ data }) {
         <div className="sat-stat">
           <span>Changed Area</span>
           <strong>{comparison.significantChangeAreaPct}%</strong>
-          <small>Mean diff: {comparison.meanBrightnessDiffPct}%</small>
+          <small>Structural Δ: {comparison.structuralChangePct ?? 0}%</small>
         </div>
-        {comparison.spectralDelta ? (
+        {spectralDelta ? (
           <div className="sat-stat">
             <span>NDVI / NDWI Delta</span>
-            <strong style={{ color: (comparison.spectralDelta.ndviChange ?? 0) >= 0 ? '#15803d' : '#b45309' }}>
-              {comparison.spectralDelta.ndviChange !== null
-                ? `${comparison.spectralDelta.ndviChange >= 0 ? '+' : ''}${comparison.spectralDelta.ndviChange}`
+            <strong style={{ color: (spectralDelta.ndviChange ?? 0) >= 0 ? '#15803d' : '#b45309' }}>
+              {spectralDelta.ndviChange !== null
+                ? `${spectralDelta.ndviChange >= 0 ? '+' : ''}${spectralDelta.ndviChange}`
                 : '—'}
             </strong>
             <small>
               NDWI:{' '}
-              {comparison.spectralDelta.ndwiChange !== null
-                ? `${comparison.spectralDelta.ndwiChange >= 0 ? '+' : ''}${comparison.spectralDelta.ndwiChange}`
+              {spectralDelta.ndwiChange !== null
+                ? `${spectralDelta.ndwiChange >= 0 ? '+' : ''}${spectralDelta.ndwiChange}`
                 : '—'}
             </small>
           </div>
         ) : (
           <div className="sat-stat">
-            <span>Center Coords</span>
-            <strong>
-              {before.lat.toFixed(4)}, {before.lng.toFixed(4)}
-            </strong>
+            <span>Hotspots Found</span>
+            <strong>{regions.length} zones</strong>
             <small>Zoom {before.zoom}</small>
           </div>
         )}
@@ -602,11 +783,11 @@ export default function SatelliteComparePanel({
             <span className="status-pill verified">Acquired {singleData.acquisitionDate}</span>
           </div>
 
-          <div className={singleData.ndviImageDataUrl ? 'sat-side-grid' : ''}>
+          <div className={singleData.ndviImageDataUrl ? 'sat-triptych-grid' : ''}>
             <div className="sat-frame">
               <img src={singleData.imageDataUrl} alt={`Satellite view at ${singleData.lat}, ${singleData.lng}`} />
               <div className="sat-frame-caption">
-                <strong>True Color Satellite ({singleData.acquisitionDate})</strong>
+                <strong>True Color ({singleData.acquisitionDate})</strong>
                 <span>
                   {singleData.lat.toFixed(4)}, {singleData.lng.toFixed(4)}
                 </span>
@@ -617,12 +798,40 @@ export default function SatelliteComparePanel({
               <div className="sat-frame">
                 <img src={singleData.ndviImageDataUrl} alt="Sentinel-2 NDVI heatmap" />
                 <div className="sat-frame-caption">
-                  <strong>NDVI Vegetation &amp; Water Index</strong>
-                  <span>Mean NDVI: {singleData.ndvi?.mean ?? '—'}</span>
+                  <strong>NDVI Vegetation Index</strong>
+                  <span>Mean: {singleData.ndvi?.mean ?? '—'}</span>
+                </div>
+              </div>
+            )}
+
+            {singleData.ndwiImageDataUrl && (
+              <div className="sat-frame">
+                <img src={singleData.ndwiImageDataUrl} alt="Sentinel-2 NDWI heatmap" />
+                <div className="sat-frame-caption">
+                  <strong>NDWI Surface Water Index</strong>
+                  <span>Mean: {singleData.ndwi?.mean ?? '—'}</span>
                 </div>
               </div>
             )}
           </div>
+
+          {singleData.coverBreakdown && (
+            <div className="sat-cover-strip">
+              <div className="sat-cover-bar">
+                <span style={{ width: `${singleData.coverBreakdown.waterSurfacePct}%`, background: '#0284c7' }} />
+                <span style={{ width: `${singleData.coverBreakdown.moistZonePct}%`, background: '#38bdf8' }} />
+                <span style={{ width: `${singleData.coverBreakdown.denseVegetationPct}%`, background: '#15803d' }} />
+                <span style={{ width: `${singleData.coverBreakdown.moderateVegetationPct}%`, background: '#4ade80' }} />
+                <span style={{ width: `${singleData.coverBreakdown.barrenSoilPct}%`, background: '#cbd5e1' }} />
+              </div>
+              <div className="sat-cover-labels">
+                <span>💧 Water: <strong>{singleData.coverBreakdown.waterSurfacePct}%</strong></span>
+                <span>🌿 Dense Veg: <strong>{singleData.coverBreakdown.denseVegetationPct}%</strong></span>
+                <span>🌱 Mod Veg: <strong>{singleData.coverBreakdown.moderateVegetationPct}%</strong></span>
+                <span>🏜️ Barren: <strong>{singleData.coverBreakdown.barrenSoilPct}%</strong></span>
+              </div>
+            </div>
+          )}
         </article>
       )}
     </section>

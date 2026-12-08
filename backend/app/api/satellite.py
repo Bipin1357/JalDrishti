@@ -138,3 +138,50 @@ def compare_before_after_satellite(
         raise HTTPException(status_code=400, detail=str(val_err))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Satellite comparison failed: {str(exc)}")
+
+
+@router.get("/change-detection")
+def run_satellite_change_detection(
+    lat: float = Query(..., ge=-85.0, le=85.0, description="Latitude in decimal degrees"),
+    lng: float = Query(..., ge=-180.0, le=180.0, description="Longitude in decimal degrees"),
+    before_date: str = Query(..., description="Before date (YYYY-MM-DD)"),
+    after_date: str = Query(..., description="After date (YYYY-MM-DD)"),
+    provider: str = Query("both", description="'sentinel2', 'esri_wayback', or 'both'"),
+    radius_km: float = Query(2.0, ge=0.3, le=20.0, description="Half-width of bounding box in km"),
+    zoom: Optional[int] = Query(None, ge=12, le=18, description="Optional tile zoom (Esri Wayback)"),
+    max_cloud: float = Query(25.0, ge=1.0, le=100.0, description="Max cloud cover % (Sentinel-2)"),
+):
+    """
+    Run illumination-normalized visual change detection (hotspot regions, structural edge delta)
+    plus Sentinel-2 NDVI/NDWI spectral change classification at the given coordinates.
+    """
+    try:
+        result = compare_satellite_imagery(
+            lat=lat,
+            lng=lng,
+            before_date=before_date,
+            after_date=after_date,
+            provider=provider,
+            radius_km=radius_km,
+            zoom=zoom,
+            max_cloud=max_cloud,
+        )
+        summary = {}
+        for prov_id, prov_data in (result.get("providers") or {}).items():
+            comp = prov_data["comparison"]
+            summary[prov_id] = {
+                "providerName": prov_data["providerName"],
+                "beforeDate": prov_data["before"]["acquisitionDate"],
+                "afterDate": prov_data["after"]["acquisitionDate"],
+                "changeSeverity": comp.get("changeSeverity"),
+                "significantChangeAreaPct": comp.get("significantChangeAreaPct"),
+                "structuralChangePct": comp.get("structuralChangePct"),
+                "detectedRegionsCount": comp.get("detectedRegionsCount"),
+                "detectedRegions": comp.get("detectedRegions"),
+                "spectralDelta": comp.get("spectralDelta"),
+            }
+        return {**result, "changeSummary": summary}
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Satellite change detection failed: {str(exc)}")

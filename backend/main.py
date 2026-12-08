@@ -40,15 +40,20 @@ app.add_middleware(
 try:
     from app.api.indices import router as indices_router
     from app.api.satellite import router as satellite_router
+    from app.api.gis import router as gis_router
+    from app.services.gis_postgis import persist_evidence_point, register_evidence_store
 except ImportError:
     from backend.app.api.indices import router as indices_router
     from backend.app.api.satellite import router as satellite_router
+    from backend.app.api.gis import router as gis_router
+    from backend.app.services.gis_postgis import persist_evidence_point, register_evidence_store
 
 # ---------------------------------------------------------------------------
 # Routers
 # ---------------------------------------------------------------------------
 app.include_router(indices_router)
 app.include_router(satellite_router)
+app.include_router(gis_router)
 
 
 import base64
@@ -313,6 +318,8 @@ evidence_db: List[dict] = [
     }
 ]
 
+register_evidence_store(evidence_db)
+
 
 # ---------------------------------------------------------------------------
 # API Routes
@@ -406,6 +413,7 @@ def submit_evidence(submission: EvidenceSubmission):
 
     # Prepend to database
     evidence_db.insert(0, new_item)
+    persist_evidence_point(new_item)
     return new_item
 
 

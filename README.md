@@ -1,2 +1,2 @@
 # JalDrishti
-SIH 2026 Project — JalDrishti
+Integrated Watershed Monitoring Platform — JalDrishti

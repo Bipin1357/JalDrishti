@@ -630,7 +630,7 @@ function Dashboard({ evidenceItems, metrics, onNavigate }) {
   return (
     <section className="page-grid">
       <div className="intro-panel">
-        <span className="eyebrow">SIH 2026 • Ministry of Rural Development</span>
+        <span className="eyebrow">Ministry of Rural Development</span>
         <h1>Geo-coded field evidence for smarter watershed decisions</h1>
         <p>
           JalDrishti combines smartphone geotagging, computer vision quality assurance, and remote sensing
@@ -976,6 +976,8 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
   });
 
   const [selectedPoint, setSelectedPoint] = useState(null);
+  const [gisStatus, setGisStatus] = useState(null);
+  const [watershedsGeoJson, setWatershedsGeoJson] = useState(null);
   const [mapSatSnapshot, setMapSatSnapshot] = useState(null);
   const [mapSatLoading, setMapSatLoading] = useState(false);
   const [mapSatError, setMapSatError] = useState('');
@@ -988,16 +990,26 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
   });
   const [eeTelemetry, setEeTelemetry] = useState(null);
 
-  // Fetch Earth Engine API status
+  // Fetch Earth Engine + PostGIS / GIS Engine status & GeoJSON watersheds
   useEffect(() => {
     fetch(`${API_BASE}/api/earthengine/status`)
       .then((res) => res.json())
+      .then((data) => setEeStatus(data))
+      .catch((err) => console.warn('EE status error:', err));
+
+    fetch(`${API_BASE}/api/gis/status`)
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        setEeStatus(data);
+        if (data) setGisStatus(data);
       })
-      .catch((err) => {
-        console.warn('EE status error:', err);
-      });
+      .catch(() => {});
+
+    fetch(`${API_BASE}/api/gis/watersheds`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.type === 'FeatureCollection') setWatershedsGeoJson(data);
+      })
+      .catch(() => {});
   }, []);
 
   // Fetch NDVI & spectral telemetry whenever GPS changes
@@ -1007,9 +1019,7 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
     const [lat, lng] = coords;
     fetch(`${API_BASE}/api/earthengine/ndvi?lat=${lat}&lng=${lng}`)
       .then((res) => res.json())
-      .then((data) => {
-        setEeTelemetry(data);
-      })
+      .then((data) => setEeTelemetry(data))
       .catch((e) => console.warn('Telemetry error:', e));
   }, [formData?.gps]);
 
@@ -1042,117 +1052,50 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
     googleSatLayerRef.current = googleSatelliteHybrid;
     googleSatelliteHybrid.addTo(map);
 
-    // Multi-Region Watershed Catchment Vector Polygons (ISRO/Bhuvan & WRIS Delineations)
+    // Multi-Region Watershed Catchment Vector Polygons (PostGIS / GeoJSON)
     const watershedGroup = L.featureGroup();
     watershedLayerRef.current = watershedGroup;
 
-    // 1. Maharashtra Deccan Basalt Watershed (Ralegan Siddhi & Hiware Bazar)
-    const maharashtraBasin = L.polygon([
-      [18.88, 74.38],
-      [19.08, 74.42],
-      [19.09, 74.63],
-      [18.99, 74.66],
-      [18.87, 74.52],
-    ], {
-      color: '#10b981',
-      weight: 2,
-      dashArray: '5, 5',
-      fillColor: '#10b981',
-      fillOpacity: 0.12,
-    }).bindPopup('<b>Ralegan Siddhi & Hiware Bazar Micro-Watershed</b><br><span style="color:#64748b">Area: ~3,400 Ha • Deccan Traps Basalt Catchment</span>');
-    watershedGroup.addLayer(maharashtraBasin);
-
-    // 2. Rajasthan Arvari River Catchment (Thanagazi, Alwar)
-    const arvariBasin = L.polygon([
-      [27.12, 76.17],
-      [27.26, 76.20],
-      [27.24, 76.32],
-      [27.14, 76.29],
-    ], {
-      color: '#eab308',
-      weight: 2,
-      dashArray: '5, 5',
-      fillColor: '#eab308',
-      fillOpacity: 0.12,
-    }).bindPopup('<b>Arvari River Basin (Alwar)</b><br><span style="color:#64748b">Tarun Bharat Sangh Johad Community Watershed</span>');
-    watershedGroup.addLayer(arvariBasin);
-
-    // 3. Telangana Adarsha ICRISAT Benchmark Watershed (Kothapally)
-    const kothapallyBasin = L.polygon([
-      [17.34, 78.08],
-      [17.41, 78.09],
-      [17.40, 78.16],
-      [17.33, 78.14],
-    ], {
-      color: '#06b6d4',
-      weight: 2,
-      dashArray: '5, 5',
-      fillColor: '#06b6d4',
-      fillOpacity: 0.12,
-    }).bindPopup('<b>Adarsha Watershed (Kothapally, ICRISAT)</b><br><span style="color:#64748b">Area: 465 Ha • Semi-Arid Tropical Benchmark Watershed</span>');
-    watershedGroup.addLayer(kothapallyBasin);
-
-    // 4. Gujarat Saurashtra Bhadar Tributary (Jasdan)
-    const saurashtraBasin = L.polygon([
-      [22.00, 71.16],
-      [22.07, 71.18],
-      [22.06, 71.26],
-      [21.99, 71.23],
-    ], {
-      color: '#3b82f6',
-      weight: 2,
-      dashArray: '5, 5',
-      fillColor: '#3b82f6',
-      fillOpacity: 0.12,
-    }).bindPopup('<b>Bhadar Tributary Catchment (Jasdan, Saurashtra)</b><br><span style="color:#64748b">Sardar Patel Water Conservation Project</span>');
-    watershedGroup.addLayer(saurashtraBasin);
-
-    // 5. Uttarakhand Kosi Springshed Catchment (Almora)
-    const kosiBasin = L.polygon([
-      [29.56, 79.60],
-      [29.64, 79.62],
-      [29.63, 79.70],
-      [29.55, 79.67],
-    ], {
-      color: '#14b8a6',
-      weight: 2,
-      dashArray: '5, 5',
-      fillColor: '#14b8a6',
-      fillOpacity: 0.12,
-    }).bindPopup('<b>Kosi River Springshed Catchment (Almora, Kumaon)</b><br><span style="color:#64748b">Himalayan Spring Rejuvenation Zone</span>');
-    watershedGroup.addLayer(kosiBasin);
-
-    // 6. Andhra Pradesh Rayalaseema Catchment (Anantapur)
-    const rayalaseemaBasin = L.polygon([
-      [14.36, 77.67],
-      [14.47, 77.70],
-      [14.45, 77.78],
-      [14.35, 77.75],
-    ], {
-      color: '#f97316',
-      weight: 2,
-      dashArray: '5, 5',
-      fillColor: '#f97316',
-      fillOpacity: 0.12,
-    }).bindPopup('<b>Rayalaseema Drought-Prone Basin (Anantapur)</b><br><span style="color:#64748b">PMKSY-WDC Integrated Watershed</span>');
-    watershedGroup.addLayer(rayalaseemaBasin);
-
-    // 7. Madhya Pradesh Satna Micro-Basin
-    const satnaBasin = L.polygon([
-      [24.595, 80.805],
-      [24.591, 80.858],
-      [24.568, 80.875],
-      [24.536, 80.854],
-      [24.545, 80.812],
-      [24.576, 80.796],
-    ], {
-      color: '#8b5cf6',
-      weight: 2,
-      dashArray: '5, 5',
-      fillColor: '#8b5cf6',
-      fillOpacity: 0.12,
-    }).bindPopup('<b>Satna Ken-Tributary Micro-Basin</b><br><span style="color:#64748b">Area: ~1,840 Ha • Hydro-DEM Delineated</span>');
-    watershedGroup.addLayer(satnaBasin);
+    if (watershedsGeoJson?.features?.length) {
+      const geoLayer = L.geoJSON(watershedsGeoJson, {
+        style: (feature) => ({
+          color: feature?.properties?.color || '#10b981',
+          weight: 2,
+          dashArray: '5, 5',
+          fillColor: feature?.properties?.color || '#10b981',
+          fillOpacity: 0.14,
+        }),
+        onEachFeature: (feature, layer) => {
+          const p = feature.properties || {};
+          layer.bindPopup(
+            `<b>${p.name || 'Watershed Basin'}</b><br/>` +
+            `<span style="color:#64748b">${p.description || p.region || ''}</span><br/>` +
+            `<small>Code: <code>${p.code || ''}</code> • Area: <b>${p.areaHectares ?? '—'} Ha</b> • Assets: <b>${p.assetCount ?? 0}</b></small>`
+          );
+        },
+      });
+      watershedGroup.addLayer(geoLayer);
+    } else {
+      const fallbackBasins = [
+        {
+          name: 'Ralegan Siddhi & Hiware Bazar Micro-Watershed',
+          desc: 'Area: ~3,400 Ha • Deccan Traps Basalt Catchment',
+          color: '#10b981',
+          pts: [[18.88, 74.38], [19.08, 74.42], [19.09, 74.63], [18.99, 74.66], [18.87, 74.52]],
+        },
+        {
+          name: 'Satna Ken-Tributary Micro-Basin',
+          desc: 'Area: ~1,840 Ha • Hydro-DEM Delineated',
+          color: '#8b5cf6',
+          pts: [[24.595, 80.805], [24.591, 80.858], [24.568, 80.875], [24.536, 80.854], [24.545, 80.812], [24.576, 80.796]],
+        },
+      ];
+      fallbackBasins.forEach((b) => {
+        L.polygon(b.pts, { color: b.color, weight: 2, dashArray: '5, 5', fillColor: b.color, fillOpacity: 0.12 })
+          .bindPopup(`<b>${b.name}</b><br><span style="color:#64748b">${b.desc}</span>`)
+          .addTo(watershedGroup);
+      });
+    }
 
     watershedGroup.addTo(map);
 
@@ -1300,7 +1243,7 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
       map.remove();
       mapInstanceRef.current = null;
     };
-  }, [evidenceItems]);
+  }, [evidenceItems, watershedsGeoJson]);
 
   // Fly to new location when formData.gps changes
   useEffect(() => {
@@ -1402,13 +1345,16 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
   };
 
   return (
-    <section className="split-layout map-layout">
-      <div className="panel map-panel">
+    <section className="page-grid">
+      <div className="panel wide map-panel">
         <div className="panel-heading" style={{ marginBottom: '0.5rem' }}>
           <div>
-            <span className="eyebrow">Spatial GIS Viewer</span>
-            <h2>Pan-India Watershed & Satellite GIS Map</h2>
+            <span className="eyebrow">Spatial GIS &amp; PostGIS Viewer</span>
+            <h2>Pan-India Watershed &amp; Satellite GIS Map</h2>
           </div>
+          <span className="gis-badge-ee">
+            {gisStatus?.postgisLive ? '🐘 PostGIS Live (EPSG:4326)' : '🗺️ GeoJSON Spatial Engine (EPSG:4326)'}
+          </span>
         </div>
 
         {/* Map Toolbar & Regional View Jump */}
@@ -1443,7 +1389,7 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
           </button>
 
           {/* Regional Quick Jump Controls */}
-          <div style={{ display: 'flex', gap: '0.3rem', marginLeft: 'auto', flexWrap: 'wrap' }}>
+          <div className="map-region-chips">
             <button
               type="button"
               className="layer-toggle"
@@ -1636,29 +1582,6 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
             ))}
           </div>
         )}
-      </div>
-
-      <div className="panel">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div>
-            <span className="eyebrow">Geo-Coded Evidence Points</span>
-            <h1 style={{ fontSize: '1.4rem' }}>Spatial Ground Records</h1>
-          </div>
-          <button
-            type="button"
-            className="secondary-action"
-            style={{ fontSize: '0.8rem', padding: '0.35rem 0.75rem' }}
-            onClick={() => onNavigate && onNavigate('evidence')}
-          >
-            + New Evidence
-          </button>
-        </div>
-        <p className="muted-copy">
-          Click on any interactive marker or watershed region to inspect ground photographs, GPS coordinates,
-          and automated remote sensing health metrics.
-        </p>
-
-        <EvidenceTable items={evidenceItems.slice(0, 4)} compact />
       </div>
     </section>
   );
@@ -2065,43 +1988,66 @@ function EvidenceTable({ items, compact = false }) {
   };
 
   return (
-    <div className="table-wrap">
-      <table className={compact ? 'compact-table' : ''}>
-        <thead>
-          <tr>
-            <th>ID</th>
-            <th>Village</th>
-            <th>Asset Type</th>
-            <th>Status</th>
-            {!compact && <th>GPS Location</th>}
-            <th>Risk Level</th>
-          </tr>
-        </thead>
-        <tbody>
-          {items.map((item) => (
-            <tr key={item.id}>
-              <td className="td-id">{item.id}</td>
-              <td>
-                <strong>{item.village}</strong>
-                {item.assetId && (
-                  <div style={{ fontSize: '0.78rem', color: '#64748b' }}>{item.assetId}</div>
-                )}
-              </td>
-              <td>{item.assetType}</td>
-              <td>
-                <span className={`status-pill ${getStatusClass(item.status)}`}>
-                  {item.status === 'Verified' ? '✓ ' : '⚠️ '}
-                  {item.status}
-                </span>
-              </td>
-              {!compact && <td className="td-gps">{item.gps}</td>}
-              <td>
-                <span className={`risk-tag ${getRiskClass(item.risk)}`}>{item.risk}</span>
-              </td>
+    <>
+      <div className="table-wrap desktop-table-wrap">
+        <table className={compact ? 'compact-table' : ''}>
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Village</th>
+              <th>Asset Type</th>
+              <th>Status</th>
+              {!compact && <th>GPS Location</th>}
+              <th>Risk Level</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody>
+            {items.map((item) => (
+              <tr key={item.id}>
+                <td className="td-id">{item.id}</td>
+                <td>
+                  <strong>{item.village}</strong>
+                  {item.assetId && (
+                    <div style={{ fontSize: '0.78rem', color: '#64748b' }}>{item.assetId}</div>
+                  )}
+                </td>
+                <td>{item.assetType}</td>
+                <td>
+                  <span className={`status-pill ${getStatusClass(item.status)}`}>
+                    {item.status === 'Verified' ? '✓ ' : '⚠️ '}
+                    {item.status}
+                  </span>
+                </td>
+                {!compact && <td className="td-gps">{item.gps}</td>}
+                <td>
+                  <span className={`risk-tag ${getRiskClass(item.risk)}`}>{item.risk}</span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="mobile-evidence-list">
+        {items.map((item) => (
+          <article key={`mob-${item.id}`} className="mobile-evidence-card">
+            <div className="mobile-evidence-top">
+              <span className="td-id">{item.id}</span>
+              <span className={`status-pill ${getStatusClass(item.status)}`}>
+                {item.status === 'Verified' ? '✓ ' : '⚠️ '}
+                {item.status}
+              </span>
+            </div>
+            <strong className="mobile-evidence-village">{item.village}</strong>
+            {item.assetId && <p className="mobile-evidence-asset">{item.assetId}</p>}
+            <div className="mobile-evidence-meta">
+              <span>{item.assetType}</span>
+              {!compact && item.gps && <span className="td-gps">{item.gps}</span>}
+              <span className={`risk-tag ${getRiskClass(item.risk)}`}>{item.risk} Risk</span>
+            </div>
+          </article>
+        ))}
+      </div>
+    </>
   );
 }
