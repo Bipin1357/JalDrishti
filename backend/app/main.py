@@ -7,12 +7,20 @@ from pydantic import BaseModel, Field
 try:
     from app.core.supabase import supabase
     from app.api.indices import router as indices_router
+    from app.api.ndvi import router as ndvi_router
+    from app.api.ndwi import router as ndwi_router
+    from app.api.change_detection import router as change_detection_router
+    from app.api.yolo import router as yolo_router
     from app.api.satellite import router as satellite_router
     from app.api.gis import router as gis_router
     from app.services.gis_postgis import persist_evidence_point, register_evidence_store
 except ImportError:
     from backend.app.core.supabase import supabase
     from backend.app.api.indices import router as indices_router
+    from backend.app.api.ndvi import router as ndvi_router
+    from backend.app.api.ndwi import router as ndwi_router
+    from backend.app.api.change_detection import router as change_detection_router
+    from backend.app.api.yolo import router as yolo_router
     from backend.app.api.satellite import router as satellite_router
     from backend.app.api.gis import router as gis_router
     from backend.app.services.gis_postgis import persist_evidence_point, register_evidence_store
@@ -51,6 +59,10 @@ app.add_middleware(
 # Routers
 # ---------------------------------------------------------------------------
 app.include_router(indices_router)
+app.include_router(ndvi_router)
+app.include_router(ndwi_router)
+app.include_router(change_detection_router)
+app.include_router(yolo_router)
 app.include_router(satellite_router)
 app.include_router(gis_router)
 
@@ -141,6 +153,8 @@ class EvidenceItem(BaseModel):
     date: str
     qualityScore: int
     cvConfidence: float
+    yoloStatus: Optional[str] = None
+    yoloDetections: Optional[List[dict]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +413,23 @@ def submit_evidence(submission: EvidenceSubmission):
     new_id = f"JD-{105 + len(evidence_db) - 4}"
     current_time = datetime.datetime.now().strftime("%d %b, %H:%M")
 
+    yolo_status_label = "not_applicable"
+    yolo_detections = None
+    if submission.photoBase64:
+        try:
+            from app.services.yolo_service import yolo_manager
+        except ImportError:
+            from backend.app.services.yolo_service import yolo_manager
+        try:
+            if yolo_manager.get_status().get("weightsAvailable"):
+                y_res = yolo_manager.run_detection(image_base64=submission.photoBase64, gps=submission.gps)
+                yolo_detections = y_res.get("detections", [])
+                yolo_status_label = "completed"
+            else:
+                yolo_status_label = "model_weights_missing"
+        except Exception:
+            yolo_status_label = "inference_unavailable"
+
     new_item = {
         "id": new_id,
         "village": submission.village.strip(),
@@ -411,7 +442,9 @@ def submit_evidence(submission: EvidenceSubmission):
         "risk": risk,
         "date": f"Just now ({current_time})",
         "qualityScore": quality_score,
-        "cvConfidence": cv_conf
+        "cvConfidence": cv_conf,
+        "yoloStatus": yolo_status_label,
+        "yoloDetections": yolo_detections,
     }
 
     evidence_db.insert(0, new_item)
@@ -439,17 +472,32 @@ def get_metrics():
 @app.get("/api/analysis")
 def get_analysis_data():
     """Return computer vision and remote sensing indicators."""
+    try:
+        from app.services.yolo_service import yolo_manager
+    except ImportError:
+        from backend.app.services.yolo_service import yolo_manager
+    yolo_status = yolo_manager.get_status()
+    coverage = yolo_status["classCoverage"]
+    supported_labels = [c["label"] for c in coverage["supportedTargetClasses"]]
+    missing_labels = [c["label"] for c in coverage["missingTargetClasses"]]
     return {
         "photoQuality": {
-            "score": "93%",
-            "status": "High Fidelity",
-            "summary": "Automated laplacian blur detection, dynamic range, and duplicate hash verified."
+            "score": "Active",
+            "status": "Laplacian + Multi-Zone Clarity",
+            "summary": "Live OpenCV Laplacian blur and lens smudge inspection enabled on evidence uploads."
         },
         "assetDetection": {
-            "predictedClass": "Check Dam / Spillway",
-            "confidence": "96.4%",
-            "boundingCoordinates": [120, 45, 480, 390],
-            "summary": "YOLO/ResNet feature extraction identified reinforced concrete spillway."
+            "modelLoaded": yolo_status["modelLoaded"],
+            "weightsAvailable": yolo_status["weightsAvailable"],
+            "device": yolo_status["compute"]["device"],
+            "trainedClasses": coverage["trainedClasses"],
+            "supportedTargetClasses": supported_labels,
+            "missingTargetClasses": missing_labels,
+            "summary": (
+                f"YOLOv11 loaded ({len(supported_labels)}/5 target classes covered)."
+                if yolo_status["modelLoaded"]
+                else f"No YOLOv11 weights loaded; dataset YAML configures {coverage['trainedClasses']}. Missing target classes: {', '.join(missing_labels)}."
+            ),
         },
         "vegetationIndex": {
             "metric": "NDVI Change",
@@ -590,33 +638,51 @@ def calculate_point_ndvi(lat: float, lng: float):
             ee_cache[cache_key] = result
             return result
         except Exception as err:
-            print(f"Live EE computation error, falling back: {err}")
+            print(f"Live EE computation error, falling back to Sentinel-2 STAC COGs: {err}")
 
-    # Fallback simulation if network or rate limit happens
-    lat_factor = abs(lat - 24.57) * 4.2
-    lng_factor = abs(lng - 80.83) * 3.8
-    base_ndvi = max(0.22, min(0.78, 0.48 - (lat_factor + lng_factor) * 0.12 + 0.05))
-    mndwi = max(-0.25, min(0.42, 0.15 - (lat_factor * 0.5)))
-    elevation = int(295 + (lat - 24.5) * 80 + (lng - 80.8) * 60)
+    # Compute genuine Sentinel-2 L2A NDVI from B08 (NIR) and B04 (Red) — never fabricate from math or RGB
+    try:
+        try:
+            from app.services.ndvi_service import analyze_location_ndvi
+        except ImportError:
+            from backend.app.services.ndvi_service import analyze_location_ndvi
 
-    if base_ndvi >= 0.45:
-        health = "High Vegetation Cover (Dense Catchment)"
-    elif base_ndvi >= 0.30:
-        health = "Moderate Canopy / Scrub Water Buffer"
-    else:
-        health = "Low Cover / Erosion Prone Runoff Zone"
-
-    result = {
-        "lat": lat,
-        "lng": lng,
-        "ndvi": round(base_ndvi, 3),
-        "mndwi": round(mndwi, 3),
-        "elevation_meters": elevation,
-        "catchment_health": health,
-        "source": "Google Earth Engine Multispectral Modeling"
-    }
-    ee_cache[cache_key] = result
-    return result
+        s2_ndvi = analyze_location_ndvi(lat=lat, lng=lng, provider="sentinel2", radius_km=1.5, max_cloud=35.0)
+        mean_ndvi = s2_ndvi.get("ndvi", {}).get("mean")
+        result = {
+            "lat": lat,
+            "lng": lng,
+            "ndvi": round(float(mean_ndvi), 4) if mean_ndvi is not None else None,
+            "ndviStats": s2_ndvi.get("ndvi"),
+            "vegetationDensity": s2_ndvi.get("vegetationDensity"),
+            "ndviImageDataUrl": s2_ndvi.get("ndviImageDataUrl"),
+            "georeference": s2_ndvi.get("georeference"),
+            "geotiffDownloadUrl": s2_ndvi.get("geotiffDownloadUrl"),
+            "sceneId": s2_ndvi.get("sceneId"),
+            "acquisitionDate": s2_ndvi.get("acquisitionDate"),
+            "mndwi": None,
+            "elevation_meters": None,
+            "catchment_health": s2_ndvi.get("catchmentHealth", "Unknown"),
+            "formula": s2_ndvi.get("formula"),
+            "bandProvenance": s2_ndvi.get("bandProvenance"),
+            "status": "ok" if mean_ndvi is not None else "missing_band_data",
+            "source": "Sentinel-2 L2A (B08 NIR / B04 Red)",
+        }
+        ee_cache[cache_key] = result
+        return result
+    except Exception as err:
+        return {
+            "lat": lat,
+            "lng": lng,
+            "ndvi": None,
+            "mndwi": None,
+            "elevation_meters": None,
+            "status": "missing_band_data",
+            "missingBands": getattr(err, "missing_bands", ["B04", "B08"]),
+            "catchment_health": "Missing Sentinel-2 Spectral Band Data",
+            "detail": str(err),
+            "source": "Sentinel-2 L2A (Unavailable)",
+        }
 
 
 @app.get("/api/earthengine/tiles")
