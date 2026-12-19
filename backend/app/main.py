@@ -1,7 +1,7 @@
 import os
 import datetime
 from typing import Optional, List
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 try:
@@ -13,9 +13,12 @@ try:
     from app.api.yolo import router as yolo_router
     from app.api.satellite import router as satellite_router
     from app.api.gis import router as gis_router
-    from app.services.gis_postgis import persist_evidence_point, register_evidence_store
+    from app.api.storage import router as storage_router
+    from app.core.supabase import verify_bearer_token
+    from app.services.gis_postgis import parse_gps_string, persist_evidence_point, register_evidence_store
+    from app.services.supabase_db import persist_evidence_photo_to_storage
 except ImportError:
-    from backend.app.core.supabase import supabase
+    from backend.app.core.supabase import supabase, verify_bearer_token
     from backend.app.api.indices import router as indices_router
     from backend.app.api.ndvi import router as ndvi_router
     from backend.app.api.ndwi import router as ndwi_router
@@ -23,7 +26,9 @@ except ImportError:
     from backend.app.api.yolo import router as yolo_router
     from backend.app.api.satellite import router as satellite_router
     from backend.app.api.gis import router as gis_router
-    from backend.app.services.gis_postgis import persist_evidence_point, register_evidence_store
+    from backend.app.api.storage import router as storage_router
+    from backend.app.services.gis_postgis import parse_gps_string, persist_evidence_point, register_evidence_store
+    from backend.app.services.supabase_db import persist_evidence_photo_to_storage
 
 app = FastAPI(
     title="JalDrishti - Integrated Watershed Monitoring API",
@@ -65,6 +70,7 @@ app.include_router(change_detection_router)
 app.include_router(yolo_router)
 app.include_router(satellite_router)
 app.include_router(gis_router)
+app.include_router(storage_router)
 
 
 import base64
@@ -155,6 +161,8 @@ class EvidenceItem(BaseModel):
     cvConfidence: float
     yoloStatus: Optional[str] = None
     yoloDetections: Optional[List[dict]] = None
+    storageObjectId: Optional[str] = None
+    photoUrl: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +378,7 @@ def get_all_evidence():
 
 
 @app.post("/api/evidence", response_model=EvidenceItem, status_code=201)
-def submit_evidence(submission: EvidenceSubmission):
+def submit_evidence(submission: EvidenceSubmission, authorization: Optional[str] = Header(None)):
     """
     Accept new field evidence, run automated CV checks (simulated blur/light scoring
     and asset classifier), assign risk rating, and register the evidence.
@@ -430,6 +438,31 @@ def submit_evidence(submission: EvidenceSubmission):
         except Exception:
             yolo_status_label = "inference_unavailable"
 
+    storage_obj_id = None
+    photo_url = None
+    owner_user_id = None
+    if authorization:
+        auth_info = verify_bearer_token(authorization)
+        if auth_info.get("authenticated"):
+            owner_user_id = auth_info.get("userId")
+
+    if submission.photoBase64:
+        try:
+            parsed_coords = parse_gps_string(submission.gps)
+            synced_photo = persist_evidence_photo_to_storage(
+                evidence_id=new_id,
+                photo_base64=submission.photoBase64,
+                photo_name=submission.photoName or f"{new_id}.jpg",
+                lat=parsed_coords[0] if parsed_coords else None,
+                lng=parsed_coords[1] if parsed_coords else None,
+                owner_user_id=owner_user_id,
+            )
+            if synced_photo:
+                storage_obj_id = synced_photo.get("id")
+                photo_url = f"/api/storage/objects/{storage_obj_id}/download"
+        except Exception:
+            storage_obj_id = None
+
     new_item = {
         "id": new_id,
         "village": submission.village.strip(),
@@ -445,46 +478,94 @@ def submit_evidence(submission: EvidenceSubmission):
         "cvConfidence": cv_conf,
         "yoloStatus": yolo_status_label,
         "yoloDetections": yolo_detections,
+        "storageObjectId": storage_obj_id,
+        "photoUrl": photo_url,
     }
 
     evidence_db.insert(0, new_item)
-    persist_evidence_point(new_item)
+    persist_evidence_point({**new_item, "ownerUserId": owner_user_id})
     return new_item
 
 
 @app.get("/api/metrics")
 def get_metrics():
-    """Return live aggregate watershed metrics for dashboards."""
+    """Return live aggregate watershed metrics dynamically computed from evidence, GIS, YOLO, and storage."""
     total = len(evidence_db)
     verified = sum(1 for item in evidence_db if item["status"] == "Verified")
-    verified_pct = int((verified / total * 100)) if total > 0 else 100
+    verified_pct = int((verified / total * 100)) if total > 0 else 0
     high_priority = sum(1 for item in evidence_db if item["risk"] in ["High", "Medium"])
-    villages = len(set(item["village"] for item in evidence_db))
+    villages = len(set(item["village"] for item in evidence_db if item.get("village")))
+
+    watersheds_count = 0
+    ai_detections_count = 0
+    storage_objects_count = 0
+    sat_scenes_count = 0
+    spectral_runs_count = 0
+    change_runs_count = 0
+
+    try:
+        try:
+            from app.services.gis_postgis import get_gis_status
+            from app.services.supabase_storage import list_storage_objects
+            from app.services.supabase_db import get_persisted_analytics
+        except ImportError:
+            from backend.app.services.gis_postgis import get_gis_status
+            from backend.app.services.supabase_storage import list_storage_objects
+            from backend.app.services.supabase_db import get_persisted_analytics
+
+        gis_stat = get_gis_status()
+        watersheds_count = int(gis_stat.get("watershedsCount", 0))
+        ai_detections_count = int(gis_stat.get("aiDetectionsCount", 0))
+        storage_objects_count = int(list_storage_objects(limit=200).get("count", 0))
+        analytics = get_persisted_analytics(limit=100)
+        sat_scenes_count = len(analytics.get("satelliteScenes", []))
+        spectral_runs_count = len(analytics.get("spectralIndexResults", []))
+        change_runs_count = len(analytics.get("changeDetectionResults", []))
+    except Exception:
+        pass
 
     return {
-        "assetsTracked": total + 122,
+        "assetsTracked": total,
+        "verifiedAssets": verified,
         "cvVerifiedRate": f"{verified_pct}%",
-        "highPrioritySites": high_priority + 10,
-        "villagesCovered": max(villages, 34)
+        "highPrioritySites": high_priority,
+        "villagesCovered": villages,
+        "watershedsCount": watersheds_count,
+        "aiDetectionsCount": ai_detections_count,
+        "storageObjectsCount": storage_objects_count,
+        "satelliteScenesCount": sat_scenes_count,
+        "spectralRunsCount": spectral_runs_count,
+        "changeRunsCount": change_runs_count,
     }
 
 
 @app.get("/api/analysis")
 def get_analysis_data():
-    """Return computer vision and remote sensing indicators."""
+    """Return live computer vision and remote sensing indicators from active runs (no fabricated metrics)."""
     try:
         from app.services.yolo_service import yolo_manager
+        from app.services.supabase_db import get_persisted_analytics
     except ImportError:
         from backend.app.services.yolo_service import yolo_manager
+        from backend.app.services.supabase_db import get_persisted_analytics
+
     yolo_status = yolo_manager.get_status()
     coverage = yolo_status["classCoverage"]
     supported_labels = [c["label"] for c in coverage["supportedTargetClasses"]]
     missing_labels = [c["label"] for c in coverage["missingTargetClasses"]]
+
+    analytics = get_persisted_analytics(limit=20)
+    spectral = analytics.get("spectralIndexResults", [])
+    changes = analytics.get("changeDetectionResults", [])
+    latest_ndvi = next((r for r in spectral if r.get("index_type") == "ndvi"), None)
+    latest_ndwi = next((r for r in spectral if r.get("index_type") == "ndwi"), None)
+    latest_change = changes[0] if changes else None
+
     return {
         "photoQuality": {
             "score": "Active",
             "status": "Laplacian + Multi-Zone Clarity",
-            "summary": "Live OpenCV Laplacian blur and lens smudge inspection enabled on evidence uploads."
+            "summary": "Live OpenCV Laplacian blur and lens smudge inspection enabled on evidence uploads.",
         },
         "assetDetection": {
             "modelLoaded": yolo_status["modelLoaded"],
@@ -500,18 +581,29 @@ def get_analysis_data():
             ),
         },
         "vegetationIndex": {
-            "metric": "NDVI Change",
-            "delta": "+14.2%",
-            "trend": "Positive vegetation recovery in catchment buffer",
-            "preMonsoonNDVI": 0.31,
-            "postMonsoonNDVI": 0.45
+            "metric": "Sentinel-2 NDVI (B08/B04)",
+            "latestMeanNDVI": latest_ndvi.get("mean_value") if latest_ndvi else None,
+            "acquisitionDate": latest_ndvi.get("acquisition_date") if latest_ndvi else None,
+            "vegIncreaseHectares": latest_change.get("veg_increase_ha") if latest_change else None,
+            "vegDecreaseHectares": latest_change.get("veg_decrease_ha") if latest_change else None,
+            "trend": (
+                latest_change.get("classification")
+                if latest_change
+                else ("Measured from live Sentinel-2 raster" if latest_ndvi else "No NDVI raster analyzed yet")
+            ),
         },
         "waterSpread": {
-            "status": "Stable Reservoir",
-            "waterIndex": "MNDWI: +0.22",
-            "estimatedAcreage": "1.8 Hectares",
-            "summary": "Sentinel-2 / field photo correlation confirms positive percolation retention."
-        }
+            "metric": "McFeeters NDWI (B03/B08)",
+            "latestMeanNDWI": latest_ndwi.get("mean_value") if latest_ndwi else None,
+            "waterSurfacePct": latest_ndwi.get("water_surface_pct") if latest_ndwi else None,
+            "waterGainHectares": latest_change.get("water_gain_ha") if latest_change else None,
+            "waterLossHectares": latest_change.get("water_loss_ha") if latest_change else None,
+            "summary": (
+                f"Water surface extent: {latest_ndwi.get('water_surface_pct')}% ({latest_ndwi.get('acquisition_date')})"
+                if latest_ndwi
+                else "No NDWI raster analyzed yet"
+            ),
+        },
     }
 
 
