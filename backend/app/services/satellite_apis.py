@@ -15,32 +15,18 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 import cv2
 import numpy as np
 
-try:
-    from app.services.satellite_providers import (
-        SatelliteQuery,
-        build_satellite_query,
-        decode_data_url_to_bgr,
-        encode_bgr_to_data_url,
-        get_cached_spectral_grid,
-        get_wayback_releases,
-        make_grid_cache_key,
-        provider_registry,
-        render_index_delta_heatmap,
-        request_with_retry,
-    )
-except ImportError:
-    from backend.app.services.satellite_providers import (
-        SatelliteQuery,
-        build_satellite_query,
-        decode_data_url_to_bgr,
-        encode_bgr_to_data_url,
-        get_cached_spectral_grid,
-        get_wayback_releases,
-        make_grid_cache_key,
-        provider_registry,
-        render_index_delta_heatmap,
-        request_with_retry,
-    )
+from .satellite_providers import (
+    SatelliteQuery,
+    build_satellite_query,
+    decode_data_url_to_bgr,
+    encode_bgr_to_data_url,
+    get_cached_spectral_grid,
+    get_wayback_releases,
+    make_grid_cache_key,
+    provider_registry,
+    render_index_delta_heatmap,
+    request_with_retry,
+)
 
 NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
 
@@ -324,10 +310,7 @@ def _compute_spectral_change_analysis(
     if not (before_img.get("ndvi") and after_img.get("ndvi")):
         return None
 
-    try:
-        from app.services.change_detection_service import compute_seasonal_uncertainty_profile
-    except ImportError:
-        from backend.app.services.change_detection_service import compute_seasonal_uncertainty_profile
+    from .change_detection_service import compute_seasonal_uncertainty_profile
 
     b_ndvi = before_img["ndvi"].get("mean")
     a_ndvi = after_img["ndvi"].get("mean")

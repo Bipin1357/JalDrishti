@@ -25,10 +25,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
-try:
-    from app.core.supabase import get_supabase_admin_client
-except ImportError:
-    from backend.app.core.supabase import get_supabase_admin_client
+from ..core.supabase import get_supabase_admin_client
 
 T = TypeVar("T")
 

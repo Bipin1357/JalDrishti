@@ -26,58 +26,31 @@ from rasterio.io import MemoryFile
 from rasterio.transform import Affine, array_bounds, from_bounds as transform_from_bounds
 from rasterio.warp import transform_bounds
 
-try:
-    from app.services.indices import calculate_ndwi
-    from app.services.ndvi_service import MissingBandDataError
-    from app.services.satellite_providers import (
-        CDSE_DEFAULT_PROCESS_URL,
-        CopernicusCDSEProvider,
-        EarthSearchSentinel2Provider,
-        IMAGE_CACHE_TTL_S,
-        SatelliteQuery,
-        SceneNotFoundError,
-        _CDSE_EVALSCRIPT,
-        _extract_band_reflectance,
-        build_satellite_query,
-        encode_bgr_to_data_url,
-        provider_registry,
-        render_index_delta_heatmap,
-        request_with_retry,
-    )
-    from app.services.spectral_raster import (
-        align_band_pair,
-        compute_basic_raster_stats,
-        export_float32_geotiff_bytes,
-        read_cog_band_georeferenced,
-        render_rgba_lut_data_url,
-        reproject_index_to_wgs84,
-    )
-except ImportError:
-    from backend.app.services.indices import calculate_ndwi
-    from backend.app.services.ndvi_service import MissingBandDataError
-    from backend.app.services.satellite_providers import (
-        CDSE_DEFAULT_PROCESS_URL,
-        CopernicusCDSEProvider,
-        EarthSearchSentinel2Provider,
-        IMAGE_CACHE_TTL_S,
-        SatelliteQuery,
-        SceneNotFoundError,
-        _CDSE_EVALSCRIPT,
-        _extract_band_reflectance,
-        build_satellite_query,
-        encode_bgr_to_data_url,
-        provider_registry,
-        render_index_delta_heatmap,
-        request_with_retry,
-    )
-    from backend.app.services.spectral_raster import (
-        align_band_pair,
-        compute_basic_raster_stats,
-        export_float32_geotiff_bytes,
-        read_cog_band_georeferenced,
-        render_rgba_lut_data_url,
-        reproject_index_to_wgs84,
-    )
+from .indices import calculate_ndwi
+from .ndvi_service import MissingBandDataError
+from .satellite_providers import (
+    CDSE_DEFAULT_PROCESS_URL,
+    CopernicusCDSEProvider,
+    EarthSearchSentinel2Provider,
+    IMAGE_CACHE_TTL_S,
+    SatelliteQuery,
+    SceneNotFoundError,
+    _CDSE_EVALSCRIPT,
+    _extract_band_reflectance,
+    build_satellite_query,
+    encode_bgr_to_data_url,
+    provider_registry,
+    render_index_delta_heatmap,
+    request_with_retry,
+)
+from .spectral_raster import (
+    align_band_pair,
+    compute_basic_raster_stats,
+    export_float32_geotiff_bytes,
+    read_cog_band_georeferenced,
+    render_rgba_lut_data_url,
+    reproject_index_to_wgs84,
+)
 
 
 NDWI_LEGEND_CLASSES: List[Dict[str, Any]] = [
@@ -548,10 +521,7 @@ def analyze_location_ndwi(
     _ndwi_cache[key] = (now_ts, payload)
     _ndwi_geotiff_cache[key] = (now_ts, geotiff_bytes)
     try:
-        try:
-            from app.services.supabase_db import persist_spectral_index_record
-        except ImportError:
-            from backend.app.services.supabase_db import persist_spectral_index_record
+        from .supabase_db import persist_spectral_index_record
         persist_spectral_index_record(
             index_type="ndwi",
             formula=payload.get("formula", "NDWI = (B03 - B08) / (B03 + B08)"),

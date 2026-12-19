@@ -47,10 +47,7 @@ from rasterio.io import MemoryFile
 from rasterio.warp import transform_bounds
 from rasterio.windows import from_bounds
 
-try:
-    from app.services.indices import calculate_ndvi, calculate_ndwi
-except ImportError:
-    from backend.app.services.indices import calculate_ndvi, calculate_ndwi
+from .indices import calculate_ndvi, calculate_ndwi
 
 # Load environment variables from CWD or backend/.env
 load_dotenv()

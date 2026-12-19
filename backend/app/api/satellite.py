@@ -7,32 +7,18 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-try:
-    from app.services.satellite_apis import (
-        KNOWN_WATERSHED_LOCATIONS,
-        compare_satellite_imagery,
-        fetch_satellite_image,
-        geocode_location,
-        search_satellite_scenes,
-    )
-    from app.services.satellite_providers import (
-        ProviderRateLimitError,
-        SatelliteProviderError,
-        provider_registry,
-    )
-except ImportError:
-    from backend.app.services.satellite_apis import (
-        KNOWN_WATERSHED_LOCATIONS,
-        compare_satellite_imagery,
-        fetch_satellite_image,
-        geocode_location,
-        search_satellite_scenes,
-    )
-    from backend.app.services.satellite_providers import (
-        ProviderRateLimitError,
-        SatelliteProviderError,
-        provider_registry,
-    )
+from ..services.satellite_apis import (
+    KNOWN_WATERSHED_LOCATIONS,
+    compare_satellite_imagery,
+    fetch_satellite_image,
+    geocode_location,
+    search_satellite_scenes,
+)
+from ..services.satellite_providers import (
+    ProviderRateLimitError,
+    SatelliteProviderError,
+    provider_registry,
+)
 
 router = APIRouter(prefix="/api/satellite", tags=["Satellite Imagery"])
 
@@ -227,18 +213,17 @@ def search_scenes_post(req: SatelliteLocationRequest):
 
 def _sync_scene_to_supabase(scene: Dict[str, Any]) -> None:
     try:
-        try:
-            from app.services.supabase_db import persist_satellite_scene_record
-        except ImportError:
-            from backend.app.services.supabase_db import persist_satellite_scene_record
+        from ..services.supabase_db import persist_satellite_scene_record
         loc = scene.get("coordinates") or {}
-        if loc.get("lat") is not None and loc.get("lng") is not None and scene.get("bbox"):
+        lat_val = loc.get("lat") if loc.get("lat") is not None else scene.get("lat")
+        lng_val = loc.get("lng") if loc.get("lng") is not None else scene.get("lng")
+        if lat_val is not None and lng_val is not None and scene.get("bbox"):
             persist_satellite_scene_record(
                 provider=scene.get("provider", "copernicus_cdse"),
                 scene_id=str(scene.get("sceneId") or f"{scene.get('provider')}_{scene.get('acquisitionDate')}"),
                 acquisition_date=str(scene.get("acquisitionDate") or ""),
-                lat=float(loc["lat"]),
-                lng=float(loc["lng"]),
+                lat=float(lat_val),
+                lng=float(lng_val),
                 bbox=scene["bbox"],
                 cloud_cover_pct=scene.get("cloudCoverPct"),
                 resolution_m=scene.get("resolutionMeters"),

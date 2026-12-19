@@ -9,22 +9,13 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-try:
-    from app.services.yolo_service import (
-        YOLOConfigurationError,
-        YOLOInferenceError,
-        YOLOWeightsNotFoundError,
-        yolo_manager,
-    )
-    from app.services.satellite_providers import SatelliteProviderError
-except ImportError:
-    from backend.app.services.yolo_service import (
-        YOLOConfigurationError,
-        YOLOInferenceError,
-        YOLOWeightsNotFoundError,
-        yolo_manager,
-    )
-    from backend.app.services.satellite_providers import SatelliteProviderError
+from ..services.yolo_service import (
+    YOLOConfigurationError,
+    YOLOInferenceError,
+    YOLOWeightsNotFoundError,
+    yolo_manager,
+)
+from ..services.satellite_providers import SatelliteProviderError
 
 router = APIRouter(prefix="/api/yolo", tags=["YOLOv11 Computer Vision"])
 

@@ -16,20 +16,12 @@ import json
 import uuid
 from typing import Any, Dict, List, Optional
 
-try:
-    from app.core.supabase import get_supabase_admin_client
-    from app.services.gis_postgis import locate_point_in_watershed
-    from app.services.supabase_storage import (
-        decode_base64_payload,
-        upload_bytes_with_sync,
-    )
-except ImportError:
-    from backend.app.core.supabase import get_supabase_admin_client
-    from backend.app.services.gis_postgis import locate_point_in_watershed
-    from backend.app.services.supabase_storage import (
-        decode_base64_payload,
-        upload_bytes_with_sync,
-    )
+from ..core.supabase import get_supabase_admin_client
+from .gis_postgis import locate_point_in_watershed
+from .supabase_storage import (
+    decode_base64_payload,
+    upload_bytes_with_sync,
+)
 
 # Local fallback registries mirroring Postgres tables when SUPABASE_URL is unset
 _local_satellite_scenes: List[Dict[str, Any]] = []

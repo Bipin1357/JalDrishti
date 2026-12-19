@@ -1,34 +1,29 @@
 import os
+import sys
 import datetime
+from pathlib import Path
 from typing import Optional, List
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-try:
-    from app.core.supabase import supabase
-    from app.api.indices import router as indices_router
-    from app.api.ndvi import router as ndvi_router
-    from app.api.ndwi import router as ndwi_router
-    from app.api.change_detection import router as change_detection_router
-    from app.api.yolo import router as yolo_router
-    from app.api.satellite import router as satellite_router
-    from app.api.gis import router as gis_router
-    from app.api.storage import router as storage_router
-    from app.core.supabase import verify_bearer_token
-    from app.services.gis_postgis import parse_gps_string, persist_evidence_point, register_evidence_store
-    from app.services.supabase_db import persist_evidence_photo_to_storage
-except ImportError:
-    from backend.app.core.supabase import supabase, verify_bearer_token
-    from backend.app.api.indices import router as indices_router
-    from backend.app.api.ndvi import router as ndvi_router
-    from backend.app.api.ndwi import router as ndwi_router
-    from backend.app.api.change_detection import router as change_detection_router
-    from backend.app.api.yolo import router as yolo_router
-    from backend.app.api.satellite import router as satellite_router
-    from backend.app.api.gis import router as gis_router
-    from backend.app.api.storage import router as storage_router
-    from backend.app.services.gis_postgis import parse_gps_string, persist_evidence_point, register_evidence_store
-    from backend.app.services.supabase_db import persist_evidence_photo_to_storage
+
+_BACKEND_ROOT = Path(__file__).resolve().parent.parent
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
+if __name__ == "__main__" and not __package__:
+    __package__ = "app"
+
+from .core.supabase import supabase, verify_bearer_token
+from .api.indices import router as indices_router
+from .api.ndvi import router as ndvi_router
+from .api.ndwi import router as ndwi_router
+from .api.change_detection import router as change_detection_router
+from .api.yolo import router as yolo_router
+from .api.satellite import router as satellite_router
+from .api.gis import router as gis_router
+from .api.storage import router as storage_router
+from .services.gis_postgis import parse_gps_string, persist_evidence_point, register_evidence_store
+from .services.supabase_db import persist_evidence_photo_to_storage
 
 app = FastAPI(
     title="JalDrishti - Integrated Watershed Monitoring API",
@@ -424,10 +419,7 @@ def submit_evidence(submission: EvidenceSubmission, authorization: Optional[str]
     yolo_status_label = "not_applicable"
     yolo_detections = None
     if submission.photoBase64:
-        try:
-            from app.services.yolo_service import yolo_manager
-        except ImportError:
-            from backend.app.services.yolo_service import yolo_manager
+        from .services.yolo_service import yolo_manager
         try:
             if yolo_manager.get_status().get("weightsAvailable"):
                 y_res = yolo_manager.run_detection(image_base64=submission.photoBase64, gps=submission.gps)
@@ -504,14 +496,9 @@ def get_metrics():
     change_runs_count = 0
 
     try:
-        try:
-            from app.services.gis_postgis import get_gis_status
-            from app.services.supabase_storage import list_storage_objects
-            from app.services.supabase_db import get_persisted_analytics
-        except ImportError:
-            from backend.app.services.gis_postgis import get_gis_status
-            from backend.app.services.supabase_storage import list_storage_objects
-            from backend.app.services.supabase_db import get_persisted_analytics
+        from .services.gis_postgis import get_gis_status
+        from .services.supabase_storage import list_storage_objects
+        from .services.supabase_db import get_persisted_analytics
 
         gis_stat = get_gis_status()
         watersheds_count = int(gis_stat.get("watershedsCount", 0))
@@ -542,12 +529,8 @@ def get_metrics():
 @app.get("/api/analysis")
 def get_analysis_data():
     """Return live computer vision and remote sensing indicators from active runs (no fabricated metrics)."""
-    try:
-        from app.services.yolo_service import yolo_manager
-        from app.services.supabase_db import get_persisted_analytics
-    except ImportError:
-        from backend.app.services.yolo_service import yolo_manager
-        from backend.app.services.supabase_db import get_persisted_analytics
+    from .services.yolo_service import yolo_manager
+    from .services.supabase_db import get_persisted_analytics
 
     yolo_status = yolo_manager.get_status()
     coverage = yolo_status["classCoverage"]
@@ -734,10 +717,7 @@ def calculate_point_ndvi(lat: float, lng: float):
 
     # Compute genuine Sentinel-2 L2A NDVI from B08 (NIR) and B04 (Red) — never fabricate from math or RGB
     try:
-        try:
-            from app.services.ndvi_service import analyze_location_ndvi
-        except ImportError:
-            from backend.app.services.ndvi_service import analyze_location_ndvi
+        from .services.ndvi_service import analyze_location_ndvi
 
         s2_ndvi = analyze_location_ndvi(lat=lat, lng=lng, provider="sentinel2", radius_km=1.5, max_cloud=35.0)
         mean_ndvi = s2_ndvi.get("ndvi", {}).get("mean")

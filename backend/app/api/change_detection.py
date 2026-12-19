@@ -13,34 +13,19 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 
-try:
-    from app.services.change_detection_service import (
-        analyze_environmental_change,
-        export_change_detection_geotiff,
-    )
-    from app.services.ndvi_service import MissingBandDataError
-    from app.services.satellite_providers import (
-        InvalidSatelliteQueryError,
-        ProviderAuthError,
-        ProviderRateLimitError,
-        ProviderTimeoutError,
-        SatelliteProviderError,
-        SceneNotFoundError,
-    )
-except ImportError:
-    from backend.app.services.change_detection_service import (
-        analyze_environmental_change,
-        export_change_detection_geotiff,
-    )
-    from backend.app.services.ndvi_service import MissingBandDataError
-    from backend.app.services.satellite_providers import (
-        InvalidSatelliteQueryError,
-        ProviderAuthError,
-        ProviderRateLimitError,
-        ProviderTimeoutError,
-        SatelliteProviderError,
-        SceneNotFoundError,
-    )
+from ..services.change_detection_service import (
+    analyze_environmental_change,
+    export_change_detection_geotiff,
+)
+from ..services.ndvi_service import MissingBandDataError
+from ..services.satellite_providers import (
+    InvalidSatelliteQueryError,
+    ProviderAuthError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+    SatelliteProviderError,
+    SceneNotFoundError,
+)
 
 router = APIRouter(prefix="/api/change-detection", tags=["Environmental Change Detection"])
 

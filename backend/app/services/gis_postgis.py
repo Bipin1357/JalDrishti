@@ -19,10 +19,7 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    from app.core.supabase import supabase
-except ImportError:
-    from backend.app.core.supabase import supabase
+from ..core.supabase import supabase
 
 EARTH_RADIUS_M = 6371008.8
 SCHEMA_PATH = Path(__file__).resolve().parent.parent.parent / "db" / "postgis_schema.sql"
@@ -372,10 +369,7 @@ def get_gis_status() -> Dict[str, Any]:
     engine = "postgis_supabase" if postgis_live else "spatial_geojson_engine"
     schema_exists = SCHEMA_PATH.exists()
 
-    try:
-        from app.services.db_migrations import get_migration_status
-    except ImportError:
-        from backend.app.services.db_migrations import get_migration_status
+    from .db_migrations import get_migration_status
 
     migrations = get_migration_status()
 

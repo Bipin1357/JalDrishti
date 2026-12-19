@@ -10,40 +10,22 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-try:
-    from app.core.supabase import check_supabase_connectivity, verify_bearer_token
-    from app.services.supabase_db import get_persisted_analytics
-    from app.services.supabase_storage import (
-        BUCKET_SPECS,
-        StorageNotFoundError,
-        StoragePermissionError,
-        StorageSyncError,
-        StorageValidationError,
-        create_signed_download_url,
-        decode_base64_payload,
-        delete_object_with_sync,
-        download_object_bytes,
-        ensure_storage_buckets,
-        list_storage_objects,
-        upload_bytes_with_sync,
-    )
-except ImportError:
-    from backend.app.core.supabase import check_supabase_connectivity, verify_bearer_token
-    from backend.app.services.supabase_db import get_persisted_analytics
-    from backend.app.services.supabase_storage import (
-        BUCKET_SPECS,
-        StorageNotFoundError,
-        StoragePermissionError,
-        StorageSyncError,
-        StorageValidationError,
-        create_signed_download_url,
-        decode_base64_payload,
-        delete_object_with_sync,
-        download_object_bytes,
-        ensure_storage_buckets,
-        list_storage_objects,
-        upload_bytes_with_sync,
-    )
+from ..core.supabase import check_supabase_connectivity, verify_bearer_token
+from ..services.supabase_db import get_persisted_analytics
+from ..services.supabase_storage import (
+    BUCKET_SPECS,
+    StorageNotFoundError,
+    StoragePermissionError,
+    StorageSyncError,
+    StorageValidationError,
+    create_signed_download_url,
+    decode_base64_payload,
+    delete_object_with_sync,
+    download_object_bytes,
+    ensure_storage_buckets,
+    list_storage_objects,
+    upload_bytes_with_sync,
+)
 
 router = APIRouter(prefix="/api/storage", tags=["Supabase Database & Storage"])
 

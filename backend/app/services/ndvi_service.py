@@ -28,34 +28,19 @@ from rasterio.io import MemoryFile
 from rasterio.transform import Affine, array_bounds, from_bounds as transform_from_bounds
 from rasterio.warp import reproject, transform_bounds
 
-try:
-    from app.services.indices import calculate_ndvi
-    from app.services.satellite_providers import (
-        CopernicusCDSEProvider,
-        EarthSearchSentinel2Provider,
-        IMAGE_CACHE_TTL_S,
-        InvalidSatelliteQueryError,
-        SatelliteProviderError,
-        SatelliteQuery,
-        SceneNotFoundError,
-        _extract_band_reflectance,
-        build_satellite_query,
-        provider_registry,
-    )
-except ImportError:
-    from backend.app.services.indices import calculate_ndvi
-    from backend.app.services.satellite_providers import (
-        CopernicusCDSEProvider,
-        EarthSearchSentinel2Provider,
-        IMAGE_CACHE_TTL_S,
-        InvalidSatelliteQueryError,
-        SatelliteProviderError,
-        SatelliteQuery,
-        SceneNotFoundError,
-        _extract_band_reflectance,
-        build_satellite_query,
-        provider_registry,
-    )
+from .indices import calculate_ndvi
+from .satellite_providers import (
+    CopernicusCDSEProvider,
+    EarthSearchSentinel2Provider,
+    IMAGE_CACHE_TTL_S,
+    InvalidSatelliteQueryError,
+    SatelliteProviderError,
+    SatelliteQuery,
+    SceneNotFoundError,
+    _extract_band_reflectance,
+    build_satellite_query,
+    provider_registry,
+)
 
 
 class MissingBandDataError(SatelliteProviderError):
@@ -511,10 +496,7 @@ def _extract_sentinel2_scene_ndvi(
         # Fetch raw bands from Process API directly for lossless B04/B08 alignment
         import math
         import os
-        try:
-            from app.services.satellite_providers import CDSE_DEFAULT_PROCESS_URL, _CDSE_EVALSCRIPT, request_with_retry
-        except ImportError:
-            from backend.app.services.satellite_providers import CDSE_DEFAULT_PROCESS_URL, _CDSE_EVALSCRIPT, request_with_retry
+        from .satellite_providers import CDSE_DEFAULT_PROCESS_URL, _CDSE_EVALSCRIPT, request_with_retry
 
         process_url = os.getenv("CDSE_PROCESS_URL", CDSE_DEFAULT_PROCESS_URL).strip() or CDSE_DEFAULT_PROCESS_URL
         width_m = max(100.0, (east - west) * 111320.0 * max(0.1, math.cos(math.radians(query.lat))))
@@ -644,10 +626,7 @@ def _extract_sentinel2_scene_ndvi(
         # Also fetch RGB preview if available (display only — never used in NDVI math)
         true_color_url: Optional[str] = None
         if vis_fut is not None:
-            try:
-                from backend.app.services.satellite_providers import _read_cog_window, encode_bgr_to_data_url
-            except ImportError:
-                from app.services.satellite_providers import _read_cog_window, encode_bgr_to_data_url
+            from .satellite_providers import _read_cog_window, encode_bgr_to_data_url
             try:
                 vis_rgb = _read_cog_window(visual_asset["href"], query.bbox, [1, 2, 3], 512)
                 rgb_u8 = np.clip(np.transpose(vis_rgb, (1, 2, 0)), 0, 255).astype(np.uint8)
@@ -773,10 +752,7 @@ def analyze_location_ndvi(
     _ndvi_cache[key] = (now_ts, payload)
     _geotiff_cache[key] = (now_ts, geotiff_bytes)
     try:
-        try:
-            from app.services.supabase_db import persist_spectral_index_record
-        except ImportError:
-            from backend.app.services.supabase_db import persist_spectral_index_record
+        from .supabase_db import persist_spectral_index_record
         persist_spectral_index_record(
             index_type="ndvi",
             formula=payload.get("formula", "NDVI = (B08 - B04) / (B08 + B04)"),
@@ -898,10 +874,7 @@ def compare_historical_ndvi(
     delta = np.full(before_arr.shape, np.nan, dtype=np.float32)
     delta[valid_both] = after_arr[valid_both] - before_arr[valid_both]
 
-    try:
-        from app.services.satellite_providers import render_index_delta_heatmap
-    except ImportError:
-        from backend.app.services.satellite_providers import render_index_delta_heatmap
+    from .satellite_providers import render_index_delta_heatmap
 
     delta_up = cv2.resize(np.where(valid_both, delta, 0.0), (512, 512), interpolation=cv2.INTER_NEAREST)
     valid_up = cv2.resize(valid_both.astype(np.uint8), (512, 512), interpolation=cv2.INTER_NEAREST) > 0

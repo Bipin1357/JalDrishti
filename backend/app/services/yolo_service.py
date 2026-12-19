@@ -32,12 +32,8 @@ from rasterio.io import MemoryFile
 from rasterio.transform import Affine
 from rasterio.warp import transform as warp_transform
 
-try:
-    from app.services.satellite_apis import fetch_satellite_image
-    from app.services.satellite_providers import decode_data_url_to_bgr
-except ImportError:
-    from backend.app.services.satellite_apis import fetch_satellite_image
-    from backend.app.services.satellite_providers import decode_data_url_to_bgr
+from .satellite_apis import fetch_satellite_image
+from .satellite_providers import decode_data_url_to_bgr
 
 SERVICES_DIR = Path(__file__).resolve().parent
 APP_DIR = SERVICES_DIR.parent
@@ -958,12 +954,8 @@ class YoloDetectionManager:
             self._detection_history = self._detection_history[:50]
 
         try:
-            try:
-                from app.services.supabase_db import persist_yolo_detection_artifact
-                from app.services.gis_postgis import persist_ai_detection_records
-            except ImportError:
-                from backend.app.services.supabase_db import persist_yolo_detection_artifact
-                from backend.app.services.gis_postgis import persist_ai_detection_records
+            from .supabase_db import persist_yolo_detection_artifact
+            from .gis_postgis import persist_ai_detection_records
             artifact = persist_yolo_detection_artifact(run_record=run_record)
             if artifact:
                 run_record["storageObjectId"] = artifact.get("id")

@@ -6,34 +6,19 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-try:
-    from app.services.db_migrations import get_migration_status
-    from app.services.gis_postgis import (
-        get_ai_detections_geojson,
-        get_evidence_geojson,
-        get_gis_status,
-        get_watersheds_geojson,
-        intersect_polygon_spatial,
-        locate_point_in_watershed,
-        query_bbox_spatial,
-        query_nearby_assets,
-        register_watershed_boundary,
-        transform_coordinates,
-    )
-except ImportError:
-    from backend.app.services.db_migrations import get_migration_status
-    from backend.app.services.gis_postgis import (
-        get_ai_detections_geojson,
-        get_evidence_geojson,
-        get_gis_status,
-        get_watersheds_geojson,
-        intersect_polygon_spatial,
-        locate_point_in_watershed,
-        query_bbox_spatial,
-        query_nearby_assets,
-        register_watershed_boundary,
-        transform_coordinates,
-    )
+from ..services.db_migrations import get_migration_status
+from ..services.gis_postgis import (
+    get_ai_detections_geojson,
+    get_evidence_geojson,
+    get_gis_status,
+    get_watersheds_geojson,
+    intersect_polygon_spatial,
+    locate_point_in_watershed,
+    query_bbox_spatial,
+    query_nearby_assets,
+    register_watershed_boundary,
+    transform_coordinates,
+)
 
 router = APIRouter(prefix="/api/gis", tags=["GIS & PostGIS"])
 

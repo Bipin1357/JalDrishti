@@ -11,36 +11,20 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 
-try:
-    from app.services.ndvi_service import (
-        MissingBandDataError,
-        analyze_location_ndvi,
-        compare_historical_ndvi,
-        export_location_ndvi_geotiff,
-    )
-    from app.services.satellite_providers import (
-        InvalidSatelliteQueryError,
-        ProviderAuthError,
-        ProviderRateLimitError,
-        ProviderTimeoutError,
-        SatelliteProviderError,
-        SceneNotFoundError,
-    )
-except ImportError:
-    from backend.app.services.ndvi_service import (
-        MissingBandDataError,
-        analyze_location_ndvi,
-        compare_historical_ndvi,
-        export_location_ndvi_geotiff,
-    )
-    from backend.app.services.satellite_providers import (
-        InvalidSatelliteQueryError,
-        ProviderAuthError,
-        ProviderRateLimitError,
-        ProviderTimeoutError,
-        SatelliteProviderError,
-        SceneNotFoundError,
-    )
+from ..services.ndvi_service import (
+    MissingBandDataError,
+    analyze_location_ndvi,
+    compare_historical_ndvi,
+    export_location_ndvi_geotiff,
+)
+from ..services.satellite_providers import (
+    InvalidSatelliteQueryError,
+    ProviderAuthError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+    SatelliteProviderError,
+    SceneNotFoundError,
+)
 
 router = APIRouter(prefix="/api/ndvi", tags=["NDVI Spectral Analysis"])
 

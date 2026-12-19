@@ -23,42 +23,23 @@ from rasterio.enums import Resampling
 from rasterio.transform import Affine, array_bounds, from_bounds as transform_from_bounds
 from rasterio.warp import reproject, transform_bounds
 
-try:
-    from app.services.indices import calculate_ndvi, calculate_ndwi
-    from app.services.ndvi_service import MissingBandDataError
-    from app.services.satellite_providers import (
-        EarthSearchSentinel2Provider,
-        IMAGE_CACHE_TTL_S,
-        SatelliteQuery,
-        SceneNotFoundError,
-        _extract_band_reflectance,
-        build_satellite_query,
-        provider_registry,
-    )
-    from app.services.spectral_raster import (
-        export_float32_geotiff_bytes,
-        read_cog_band_georeferenced,
-        render_rgba_lut_data_url,
-        reproject_index_to_wgs84,
-    )
-except ImportError:
-    from backend.app.services.indices import calculate_ndvi, calculate_ndwi
-    from backend.app.services.ndvi_service import MissingBandDataError
-    from backend.app.services.satellite_providers import (
-        EarthSearchSentinel2Provider,
-        IMAGE_CACHE_TTL_S,
-        SatelliteQuery,
-        SceneNotFoundError,
-        _extract_band_reflectance,
-        build_satellite_query,
-        provider_registry,
-    )
-    from backend.app.services.spectral_raster import (
-        export_float32_geotiff_bytes,
-        read_cog_band_georeferenced,
-        render_rgba_lut_data_url,
-        reproject_index_to_wgs84,
-    )
+from .indices import calculate_ndvi, calculate_ndwi
+from .ndvi_service import MissingBandDataError
+from .satellite_providers import (
+    EarthSearchSentinel2Provider,
+    IMAGE_CACHE_TTL_S,
+    SatelliteQuery,
+    SceneNotFoundError,
+    _extract_band_reflectance,
+    build_satellite_query,
+    provider_registry,
+)
+from .spectral_raster import (
+    export_float32_geotiff_bytes,
+    read_cog_band_georeferenced,
+    render_rgba_lut_data_url,
+    reproject_index_to_wgs84,
+)
 
 
 # Sentinel-2 L2A Scene Classification Layer (SCL) classes to exclude from valid change analysis:
@@ -641,10 +622,7 @@ def _fetch_scene_spectral_bundle(query: SatelliteQuery) -> Dict[str, Any]:
     true_color_url: Optional[str] = None
     if visual_asset and visual_asset.get("href"):
         try:
-            try:
-                from app.services.satellite_providers import _read_cog_window, encode_bgr_to_data_url
-            except ImportError:
-                from backend.app.services.satellite_providers import _read_cog_window, encode_bgr_to_data_url
+            from .satellite_providers import _read_cog_window, encode_bgr_to_data_url
             vis_rgb = _read_cog_window(visual_asset["href"], query.bbox, [1, 2, 3], 512)
             rgb_u8 = np.clip(np.transpose(vis_rgb, (1, 2, 0)), 0, 255).astype(np.uint8)
             true_color_url = encode_bgr_to_data_url(cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR), fmt="png")
@@ -806,10 +784,7 @@ def analyze_environmental_change(
     }
     _change_cache[cache_key] = (now_ts, payload)
     try:
-        try:
-            from app.services.supabase_db import persist_change_detection_record
-        except ImportError:
-            from backend.app.services.supabase_db import persist_change_detection_record
+        from .supabase_db import persist_change_detection_record
         persist_change_detection_record(
             before_date=b_scene["acquisitionDate"],
             after_date=a_scene["acquisitionDate"],

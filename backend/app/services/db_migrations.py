@@ -14,10 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-try:
-    from app.core.supabase import supabase
-except ImportError:
-    from backend.app.core.supabase import supabase
+from ..core.supabase import supabase
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent.parent / "db" / "migrations"
 DESTRUCTIVE_UP_PATTERNS = (
