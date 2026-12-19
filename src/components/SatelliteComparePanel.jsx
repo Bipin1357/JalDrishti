@@ -1,17 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-
-function parseCoords(gpsStr) {
-  if (!gpsStr) return [18.9186, 74.4172];
-  const cleaned = String(gpsStr).replace(/[^\d.,\-\s]/g, '').trim();
-  const parts = cleaned.split(/[,\s]+/).map(Number).filter((n) => !isNaN(n));
-  if (parts.length >= 2) {
-    const [lat, lng] = parts;
-    if (lat >= -85 && lat <= 85 && lng >= -180 && lng <= 180) {
-      return [lat, lng];
-    }
-  }
-  return [18.9186, 74.4172];
-}
+import {
+  fetchLocationSatelliteImage,
+  parseCoordinates,
+  searchAvailableAcquisitions,
+  validateBboxString,
+  validateDateRange,
+  validateLatLng,
+} from '../utils/satelliteClient';
 
 const PRESET_TIMELINES = [
   { label: '5-Yr Change (2019 → 2025)', before: '2019-09-18', after: '2025-02-15' },
@@ -31,10 +26,19 @@ const QUICK_SITES = [
 /**
  * Interactive Before/After swipe slider for two aligned satellite images.
  */
-function BeforeAfterSlider({ beforeSrc, afterSrc, beforeLabel, afterLabel }) {
+function BeforeAfterSlider({ beforeSrc, afterSrc, beforeLabel, afterLabel, zoom = 1 }) {
   const [splitPct, setSplitPct] = useState(50);
   const [isDragging, setIsDragging] = useState(false);
   const stageRef = useRef(null);
+
+  const imgZoomStyle =
+    zoom > 1
+      ? {
+          transform: `scale(${zoom})`,
+          transformOrigin: 'center center',
+          transition: isDragging ? 'none' : 'transform 0.16s ease-out',
+        }
+      : undefined;
 
   const updateSplitFromClientX = (clientX) => {
     if (!stageRef.current) return;
@@ -75,12 +79,24 @@ function BeforeAfterSlider({ beforeSrc, afterSrc, beforeLabel, afterLabel }) {
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
       >
-        <img src={afterSrc} alt={afterLabel} className="sat-slider-img" draggable={false} />
+        <img
+          src={afterSrc}
+          alt={afterLabel}
+          className="sat-slider-img"
+          style={imgZoomStyle}
+          draggable={false}
+        />
         <div
           className="sat-slider-before-layer"
           style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
         >
-          <img src={beforeSrc} alt={beforeLabel} className="sat-slider-img" draggable={false} />
+          <img
+            src={beforeSrc}
+            alt={beforeLabel}
+            className="sat-slider-img"
+            style={imgZoomStyle}
+            draggable={false}
+          />
         </div>
 
         <div className="sat-slider-divider" style={{ left: `${splitPct}%` }}>
@@ -112,23 +128,23 @@ function BeforeAfterSlider({ beforeSrc, afterSrc, beforeLabel, afterLabel }) {
 function IndexLegend({ mode }) {
   if (mode === 'ndvi') {
     return (
-      <div className="sat-legend">
-        <span><i style={{ background: '#195faa' }} /> Water (&lt;0)</span>
-        <span><i style={{ background: '#a57d5a' }} /> Bare Soil</span>
-        <span><i style={{ background: '#e1b94b' }} /> Sparse</span>
-        <span><i style={{ background: '#73c33c' }} /> Moderate Veg</span>
-        <span><i style={{ background: '#147d2d' }} /> Dense Canopy</span>
+      <div className="sat-legend" aria-label="NDVI vegetation density legend">
+        <span><i style={{ background: '#195faa' }} /> Water (&lt;0.00)</span>
+        <span><i style={{ background: '#b4825a' }} /> Barren Soil (0.00–0.15)</span>
+        <span><i style={{ background: '#eab308' }} /> Sparse Veg (0.15–0.30)</span>
+        <span><i style={{ background: '#4ade80' }} /> Moderate Veg (0.30–0.55)</span>
+        <span><i style={{ background: '#147d2d' }} /> Dense Canopy (0.55–1.00)</span>
       </div>
     );
   }
   if (mode === 'ndwi') {
     return (
-      <div className="sat-legend">
-        <span><i style={{ background: '#9b694b' }} /> Dry Land</span>
-        <span><i style={{ background: '#a5a091' }} /> Low Moisture</span>
-        <span><i style={{ background: '#8ccdd7' }} /> Moist Bank</span>
-        <span><i style={{ background: '#37a5eb' }} /> Shallow Water</span>
-        <span><i style={{ background: '#0f4bb9' }} /> Deep Water</span>
+      <div className="sat-legend" aria-label="McFeeters NDWI water index legend">
+        <span><i style={{ background: '#9b694b' }} /> Dry Upland (&lt;-0.30)</span>
+        <span><i style={{ background: '#b8ab96' }} /> Bare Soil (-0.30–-0.05)</span>
+        <span><i style={{ background: '#67e8f9' }} /> Moist Margin (-0.05–0.05)</span>
+        <span><i style={{ background: '#38bdf8' }} /> Shallow Water (0.05–0.25)</span>
+        <span><i style={{ background: '#0f4bb9' }} /> Open Water (0.25–1.00)</span>
       </div>
     );
   }
@@ -145,14 +161,35 @@ function IndexLegend({ mode }) {
 /**
  * Renders comparison results for a single satellite API provider.
  */
-function ProviderComparisonCard({ data }) {
+function ProviderComparisonCard({ data, apiBase = '' }) {
   const [viewMode, setViewMode] = useState('slider'); // 'slider' | 'side' | 'change' | 'ndvi' | 'ndwi'
+  const [syncZoom, setSyncZoom] = useState(1);
   const { providerName, resolution, before, after, comparison } = data;
-  const isSentinel = data.provider === 'sentinel2';
+  const isSentinel = data.provider === 'sentinel2' || data.provider === 'copernicus_cdse';
   const hasNdviImages = isSentinel && before?.ndviImageDataUrl && after?.ndviImageDataUrl;
   const hasNdwiImages = isSentinel && before?.ndwiImageDataUrl && after?.ndwiImageDataUrl;
   const spectralDelta = comparison?.spectralDelta;
   const regions = comparison?.detectedRegions || [];
+
+  const sharedLat = before?.lat ?? after?.lat ?? comparison?.lat;
+  const sharedLng = before?.lng ?? after?.lng ?? comparison?.lng;
+  const sharedBbox = before?.bbox || after?.bbox;
+  const adjustSyncZoom = (delta) =>
+    setSyncZoom((prev) => Math.max(1, Math.min(3, Number((prev + delta).toFixed(1)))));
+  const formatCloudOrSource = (scene) =>
+    scene?.cloudCoverPct !== null && scene?.cloudCoverPct !== undefined
+      ? `Cloud: ${scene.cloudCoverPct}%`
+      : scene?.releaseId
+        ? `Release #${scene.releaseId}`
+        : scene?.platform || providerName;
+  const sideZoomStyle =
+    syncZoom > 1
+      ? {
+          transform: `scale(${syncZoom})`,
+          transformOrigin: 'center center',
+          transition: 'transform 0.16s ease-out',
+        }
+      : undefined;
 
   const beforeImg =
     viewMode === 'ndvi' && hasNdviImages
@@ -227,6 +264,18 @@ function ProviderComparisonCard({ data }) {
         </div>
       )}
 
+      {before?.metadata?.note && (
+        <div className="status-pill pending" style={{ marginBottom: '0.5rem', lineHeight: 1.4 }}>
+          ℹ️ {before.metadata.note}
+        </div>
+      )}
+
+      {!hasNdviImages && (
+        <div className="status-pill needs-review" style={{ marginBottom: '0.5rem', lineHeight: 1.4 }}>
+          ⚠️ Spectral bands B04 (Red) &amp; B08 (NIR) unavailable for this RGB-only source; NDVI is not approximated from RGB. Select <strong>Sentinel-2 L2A (Element84 STAC)</strong> for genuine B08/B04 NDVI.
+        </div>
+      )}
+
       {spectralDelta?.changeClassification && (
         <div className="sat-classification-bar">
           <span className="status-pill verified">🛰️ {spectralDelta.changeClassification}</span>
@@ -244,6 +293,52 @@ function ProviderComparisonCard({ data }) {
         </div>
       )}
 
+      <div className="sat-sync-bar">
+        <div className="sat-sync-geo">
+          {sharedLat != null && sharedLng != null && (
+            <span>
+              📍 {Number(sharedLat).toFixed(4)}, {Number(sharedLng).toFixed(4)}
+            </span>
+          )}
+          {Array.isArray(sharedBbox) && sharedBbox.length === 4 && (
+            <code>
+              Bounds [{sharedBbox.map((n) => Number(n).toFixed(3)).join(', ')}]
+            </code>
+          )}
+        </div>
+        <div className="sat-zoom-controls" aria-label="Synchronized zoom controls">
+          <span className="sat-zoom-label">Sync Zoom</span>
+          <button
+            type="button"
+            className="sat-zoom-btn"
+            aria-label="Zoom out synchronized view"
+            disabled={syncZoom <= 1}
+            onClick={() => adjustSyncZoom(-0.5)}
+          >
+            −
+          </button>
+          <span className="sat-zoom-readout">{syncZoom.toFixed(1)}×</span>
+          <button
+            type="button"
+            className="sat-zoom-btn"
+            aria-label="Zoom in synchronized view"
+            disabled={syncZoom >= 3}
+            onClick={() => adjustSyncZoom(0.5)}
+          >
+            +
+          </button>
+          {syncZoom > 1 && (
+            <button
+              type="button"
+              className="sat-zoom-btn"
+              onClick={() => setSyncZoom(1)}
+            >
+              Reset
+            </button>
+          )}
+        </div>
+      </div>
+
       {(viewMode === 'slider' || viewMode === 'ndvi' || viewMode === 'ndwi') && (
         <>
           <BeforeAfterSlider
@@ -251,9 +346,53 @@ function ProviderComparisonCard({ data }) {
             afterSrc={afterImg}
             beforeLabel={before.acquisitionDate}
             afterLabel={after.acquisitionDate}
+            zoom={syncZoom}
           />
-          {viewMode === 'ndvi' && <IndexLegend mode="ndvi" />}
-          {viewMode === 'ndwi' && <IndexLegend mode="ndwi" />}
+          {viewMode === 'ndvi' && (
+            <>
+              <IndexLegend mode="ndvi" />
+              {sharedLat != null && sharedLng != null && (
+                <div className="sat-ndvi-meta-bar">
+                  <span>
+                    Formula: <code>NDVI = (B08 − B04) / (B08 + B04)</code> · Mean:{' '}
+                    <strong>{before.ndvi?.mean ?? '—'}</strong> → <strong>{after.ndvi?.mean ?? '—'}</strong>
+                  </span>
+                  <a
+                    className="gis-preset-chip"
+                    style={{ textDecoration: 'none' }}
+                    href={`${apiBase}/api/ndvi/raster?lat=${sharedLat}&lng=${sharedLng}&date=${after.acquisitionDate}&provider=sentinel2`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    ⬇ Download Georeferenced NDVI GeoTIFF
+                  </a>
+                </div>
+              )}
+            </>
+          )}
+          {viewMode === 'ndwi' && (
+            <>
+              <IndexLegend mode="ndwi" />
+              {sharedLat != null && sharedLng != null && (
+                <div className="sat-ndvi-meta-bar">
+                  <span>
+                    McFeeters <code>NDWI = (B03 − B08) / (B03 + B08)</code> · Mean:{' '}
+                    <strong>{before.ndwi?.mean ?? '—'}</strong> → <strong>{after.ndwi?.mean ?? '—'}</strong>{' '}
+                    <small>(10m Green/NIR; vs SWIR-based MNDWI B03/B11)</small>
+                  </span>
+                  <a
+                    className="gis-preset-chip"
+                    style={{ textDecoration: 'none' }}
+                    href={`${apiBase}/api/ndwi/raster?lat=${sharedLat}&lng=${sharedLng}&date=${after.acquisitionDate}&provider=sentinel2`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    ⬇ Download Georeferenced NDWI GeoTIFF
+                  </a>
+                </div>
+              )}
+            </>
+          )}
         </>
       )}
 
@@ -293,17 +432,29 @@ function ProviderComparisonCard({ data }) {
       {viewMode === 'side' && (
         <div className="sat-side-grid">
           <div className="sat-frame">
-            <img src={before.imageDataUrl} alt={`Before ${before.acquisitionDate}`} />
+            <div className="sat-frame-viewport">
+              <img
+                src={before.imageDataUrl}
+                alt={`Before ${before.acquisitionDate}`}
+                style={sideZoomStyle}
+              />
+            </div>
             <div className="sat-frame-caption">
               <strong>Before: {before.acquisitionDate}</strong>
-              {before.cloudCoverPct !== undefined && <span>Cloud: {before.cloudCoverPct}%</span>}
+              <span>{formatCloudOrSource(before)}</span>
             </div>
           </div>
           <div className="sat-frame">
-            <img src={after.imageDataUrl} alt={`After ${after.acquisitionDate}`} />
+            <div className="sat-frame-viewport">
+              <img
+                src={after.imageDataUrl}
+                alt={`After ${after.acquisitionDate}`}
+                style={sideZoomStyle}
+              />
+            </div>
             <div className="sat-frame-caption">
               <strong>After: {after.acquisitionDate}</strong>
-              {after.cloudCoverPct !== undefined && <span>Cloud: {after.cloudCoverPct}%</span>}
+              <span>{formatCloudOrSource(after)}</span>
             </div>
           </div>
         </div>
@@ -339,6 +490,34 @@ function ProviderComparisonCard({ data }) {
               ))}
             </div>
           )}
+          {spectralDelta && (
+            <div className="sat-ndvi-meta-bar">
+              <span>
+                Valid Area: <strong>{spectralDelta.validComparedHectares ?? '—'} ha</strong> · Veg Gain:{' '}
+                <strong>+{spectralDelta.vegetationGainHectares ?? 0} ha</strong> · Veg Loss:{' '}
+                <strong>−{spectralDelta.vegetationLossHectares ?? 0} ha</strong> · Water Gain:{' '}
+                <strong>+{spectralDelta.waterGainHectares ?? 0} ha</strong> · Water Loss:{' '}
+                <strong>−{spectralDelta.waterLossHectares ?? 0} ha</strong>
+                {spectralDelta.uncertainty && (
+                  <>
+                    {' '}· Confidence: <strong>{spectralDelta.uncertainty.confidenceLevel}</strong> (
+                    {spectralDelta.uncertainty.seasonalStatus})
+                  </>
+                )}
+              </span>
+              {sharedLat != null && sharedLng != null && (
+                <a
+                  className="gis-preset-chip"
+                  style={{ textDecoration: 'none' }}
+                  href={`${apiBase}/api/change-detection/raster?kind=classified&lat=${sharedLat}&lng=${sharedLng}&before_date=${before.acquisitionDate}&after_date=${after.acquisitionDate}`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  ⬇ Download Change GeoTIFF
+                </a>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -364,12 +543,12 @@ function ProviderComparisonCard({ data }) {
         <div className="sat-stat">
           <span>Before Acquisition</span>
           <strong>{before.acquisitionDate}</strong>
-          <small>{isSentinel ? `Cloud ${before.cloudCoverPct}%` : `Release #${before.releaseId}`}</small>
+          <small>{formatCloudOrSource(before)} · {before.providerName || providerName}</small>
         </div>
         <div className="sat-stat">
           <span>After Acquisition</span>
           <strong>{after.acquisitionDate}</strong>
-          <small>{isSentinel ? `Cloud ${after.cloudCoverPct}%` : `Release #${after.releaseId}`}</small>
+          <small>{formatCloudOrSource(after)} · {after.providerName || providerName}</small>
         </div>
         <div className="sat-stat">
           <span>Changed Area</span>
@@ -411,41 +590,143 @@ export default function SatelliteComparePanel({
   gps,
   onLocationChange,
   onSentinelTelemetry,
+  defaultMode = 'compare',
+  autoLoad = true,
+  selectedBoundary = null,
+  onClearBoundary,
 }) {
-  const [initLat, initLng] = parseCoords(gps);
+  const [initLat, initLng] = parseCoordinates(gps);
   const [latInput, setLatInput] = useState(initLat.toFixed(4));
   const [lngInput, setLngInput] = useState(initLng.toFixed(4));
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [searchingPlace, setSearchingPlace] = useState(false);
 
-  const [mode, setMode] = useState('compare'); // 'compare' | 'single'
-  const [provider, setProvider] = useState('both'); // 'both' | 'sentinel2' | 'esri_wayback'
+  const [mode, setMode] = useState(defaultMode); // 'compare' | 'single'
+  const [provider, setProvider] = useState(
+    defaultMode === 'single' ? 'copernicus_cdse' : 'copernicus_cdse,esri_wayback'
+  );
   const [beforeDate, setBeforeDate] = useState('2019-09-18');
   const [afterDate, setAfterDate] = useState('2025-02-15');
-  const [singleDate, setSingleDate] = useState('2025-02-15');
+  const [useTimeRanges, setUseTimeRanges] = useState(false);
+  const [beforeStartDate, setBeforeStartDate] = useState('2019-09-01');
+  const [beforeEndDate, setBeforeEndDate] = useState('2019-09-30');
+  const [afterStartDate, setAfterStartDate] = useState('2025-02-01');
+  const [afterEndDate, setAfterEndDate] = useState('2025-02-28');
+  const [rangeStartDate, setRangeStartDate] = useState('2025-01-01');
+  const [rangeEndDate, setRangeEndDate] = useState('2025-02-28');
   const [radiusKm, setRadiusKm] = useState(1.5);
+  const [maxCloud, setMaxCloud] = useState(25);
+  const [resolutionM, setResolutionM] = useState(10);
+  const [bboxInput, setBboxInput] = useState('');
 
   const [loading, setLoading] = useState(false);
+  const [searchingScenes, setSearchingScenes] = useState(false);
+  const [availableScenes, setAvailableScenes] = useState(null);
+  const [selectedSceneDate, setSelectedSceneDate] = useState('');
   const [error, setError] = useState('');
   const [compareData, setCompareData] = useState(null);
   const [singleData, setSingleData] = useState(null);
 
   // Sync coordinate inputs when external GPS changes (e.g. from Geo Map click)
   useEffect(() => {
-    const [newLat, newLng] = parseCoords(gps);
+    const [newLat, newLng] = parseCoordinates(gps);
     setLatInput(newLat.toFixed(4));
     setLngInput(newLng.toFixed(4));
   }, [gps]);
 
-  const runSatelliteFetch = async (overrideLat, overrideLng, overrideMode) => {
+  // Sync bounding box input when a geographical boundary is selected from the map
+  useEffect(() => {
+    if (selectedBoundary?.bbox?.length === 4) {
+      setBboxInput(selectedBoundary.bbox.map((v) => Number(v).toFixed(4)).join(', '));
+    }
+  }, [selectedBoundary]);
+
+  const getValidatedGeoInputs = () => {
+    const coordErr = validateLatLng(latInput, lngInput);
+    if (coordErr) return { error: coordErr };
+    const { bbox, error: bboxErr } = validateBboxString(bboxInput);
+    if (bboxErr) return { error: bboxErr };
+    return { lat: Number(latInput), lng: Number(lngInput), bbox, error: null };
+  };
+
+  const handleFindAcquisitions = async () => {
+    const geo = getValidatedGeoInputs();
+    if (geo.error) {
+      setError(geo.error);
+      return;
+    }
+    const dateErr = validateDateRange(rangeStartDate, rangeEndDate);
+    if (dateErr) {
+      setError(dateErr);
+      return;
+    }
+
+    const singleProvider = provider.includes(',') ? provider.split(',')[0] : provider === 'both' ? 'copernicus_cdse' : provider;
+    setSearchingScenes(true);
+    setError('');
+    try {
+      const data = await searchAvailableAcquisitions(apiBase, {
+        lat: geo.lat,
+        lng: geo.lng,
+        bbox: geo.bbox,
+        geometry: selectedBoundary?.geometry || null,
+        startDate: rangeStartDate,
+        endDate: rangeEndDate,
+        provider: singleProvider,
+        radiusKm,
+        maxCloud,
+        resolutionM,
+      });
+      setAvailableScenes(data);
+      if (data.scenes?.length > 0) {
+        setSelectedSceneDate(data.scenes[0].acquisitionDate);
+      } else {
+        setSelectedSceneDate('');
+      }
+    } catch (err) {
+      setError(err.message || 'Unable to retrieve available acquisition dates.');
+      setAvailableScenes(null);
+    } finally {
+      setSearchingScenes(false);
+    }
+  };
+
+  const runSatelliteFetch = async (overrideLat, overrideLng, overrideMode, overrideDate = null) => {
     const lat = Number(overrideLat ?? latInput);
     const lng = Number(overrideLng ?? lngInput);
     const activeMode = overrideMode ?? mode;
 
-    if (isNaN(lat) || isNaN(lng) || lat < -85 || lat > 85 || lng < -180 || lng > 180) {
-      setError('Enter valid coordinates (Latitude -85..85, Longitude -180..180).');
+    const coordErr = validateLatLng(lat, lng);
+    if (coordErr) {
+      setError(coordErr);
       return;
+    }
+    const { bbox, error: bboxErr } = validateBboxString(bboxInput);
+    if (bboxErr) {
+      setError(bboxErr);
+      return;
+    }
+
+    if (activeMode === 'single' && !overrideDate) {
+      const dateErr = validateDateRange(rangeStartDate, rangeEndDate);
+      if (dateErr) {
+        setError(dateErr);
+        return;
+      }
+    }
+
+    if (activeMode === 'compare' && useTimeRanges) {
+      const beforeRangeErr = validateDateRange(beforeStartDate, beforeEndDate);
+      if (beforeRangeErr) {
+        setError(`Before period: ${beforeRangeErr}`);
+        return;
+      }
+      const afterRangeErr = validateDateRange(afterStartDate, afterEndDate);
+      if (afterRangeErr) {
+        setError(`After period: ${afterRangeErr}`);
+        return;
+      }
     }
 
     setLoading(true);
@@ -456,11 +737,21 @@ export default function SatelliteComparePanel({
         const params = new URLSearchParams({
           lat: String(lat),
           lng: String(lng),
-          before_date: beforeDate,
-          after_date: afterDate,
           provider,
           radius_km: String(radiusKm),
+          max_cloud: String(maxCloud),
+          resolution_m: String(resolutionM),
         });
+        if (useTimeRanges) {
+          params.set('before_start_date', beforeStartDate);
+          params.set('before_end_date', beforeEndDate);
+          params.set('after_start_date', afterStartDate);
+          params.set('after_end_date', afterEndDate);
+        } else {
+          params.set('before_date', beforeDate);
+          params.set('after_date', afterDate);
+        }
+        if (bbox) params.set('bbox', bbox.join(','));
         const res = await fetch(`${apiBase}/api/satellite/compare?${params.toString()}`);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
@@ -468,23 +759,27 @@ export default function SatelliteComparePanel({
         }
         setCompareData(data);
         setSingleData(null);
-        if (onSentinelTelemetry && data.providers?.sentinel2) {
-          onSentinelTelemetry(data.providers.sentinel2);
+        const spectralProvider = data.providers?.copernicus_cdse?.before?.ndvi
+          ? data.providers.copernicus_cdse
+          : data.providers?.sentinel2;
+        if (onSentinelTelemetry && spectralProvider) {
+          onSentinelTelemetry(spectralProvider);
         }
       } else {
-        const singleProvider = provider === 'both' ? 'sentinel2' : provider;
-        const params = new URLSearchParams({
-          lat: String(lat),
-          lng: String(lng),
-          date: singleDate,
+        const singleProvider = provider.includes(',') ? provider.split(',')[0] : provider === 'both' ? 'copernicus_cdse' : provider;
+        const data = await fetchLocationSatelliteImage(apiBase, {
+          lat,
+          lng,
+          bbox,
+          geometry: selectedBoundary?.geometry || null,
+          date: overrideDate || selectedSceneDate || null,
+          startDate: rangeStartDate,
+          endDate: rangeEndDate,
           provider: singleProvider,
-          radius_km: String(radiusKm),
+          radiusKm,
+          maxCloud,
+          resolutionM,
         });
-        const res = await fetch(`${apiBase}/api/satellite/fetch?${params.toString()}`);
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data.detail || `Backend returned HTTP ${res.status}`);
-        }
         setSingleData(data);
         setCompareData(null);
       }
@@ -495,9 +790,11 @@ export default function SatelliteComparePanel({
     }
   };
 
-  // Auto-load initial comparison once when mounted
+  // Auto-load initial imagery once when mounted if autoLoad is enabled
   useEffect(() => {
-    runSatelliteFetch(initLat, initLng, 'compare');
+    if (autoLoad) {
+      runSatelliteFetch(initLat, initLng, defaultMode);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -571,8 +868,9 @@ export default function SatelliteComparePanel({
         </div>
 
         <p className="muted-copy" style={{ marginBottom: '1rem' }}>
-          Fetches live location-centered imagery from <strong>Sentinel-2 L2A (Element84 Earth Search STAC)</strong> and{' '}
-          <strong>Esri World Imagery Wayback</strong> for temporal check dam, pond, and catchment change analysis.
+          Fetches live location-centered imagery via a unified provider registry supporting{' '}
+          <strong>Copernicus Data Space Ecosystem (CDSE)</strong>, <strong>Esri World Imagery Wayback</strong>, and{' '}
+          <strong>Sentinel-2 L2A (Element84 STAC)</strong>.
         </p>
 
         {/* Location Search + Coordinates Bar */}
@@ -676,46 +974,137 @@ export default function SatelliteComparePanel({
               value={provider}
               onChange={(e) => setProvider(e.target.value)}
             >
-              <option value="both">Both APIs (Sentinel-2 + Esri Wayback)</option>
+              <option value="copernicus_cdse,esri_wayback">Copernicus CDSE + Esri Wayback (Primary Pair)</option>
+              <option value="sentinel2,esri_wayback">Element84 Sentinel-2 (10m) + Esri Wayback</option>
+              <option value="copernicus_cdse">Copernicus Data Space Ecosystem (CDSE)</option>
+              <option value="esri_wayback">Esri World Imagery Wayback (~0.6–10m)</option>
               <option value="sentinel2">Sentinel-2 L2A (Element84 STAC · 10m + NDVI)</option>
-              <option value="esri_wayback">Esri World Imagery Wayback (~0.5–1m Historical)</option>
             </select>
           </div>
 
           {mode === 'compare' ? (
             <>
               <div className="sat-field">
-                <label className="form-label">Before Date</label>
+                <label className="form-label">Date Selection</label>
+                <div className="sat-view-pills" role="group" aria-label="Compare date selection mode">
+                  <button
+                    type="button"
+                    className={`sat-pill-btn ${!useTimeRanges ? 'active' : ''}`}
+                    onClick={() => setUseTimeRanges(false)}
+                  >
+                    Exact Dates
+                  </button>
+                  <button
+                    type="button"
+                    className={`sat-pill-btn ${useTimeRanges ? 'active' : ''}`}
+                    onClick={() => setUseTimeRanges(true)}
+                  >
+                    Time Periods
+                  </button>
+                </div>
+              </div>
+              {!useTimeRanges ? (
+                <>
+                  <div className="sat-field">
+                    <label className="form-label" htmlFor="sat-before-date">Before Date</label>
+                    <input
+                      id="sat-before-date"
+                      type="date"
+                      className="form-input"
+                      value={beforeDate}
+                      onChange={(e) => setBeforeDate(e.target.value)}
+                    />
+                  </div>
+                  <div className="sat-field">
+                    <label className="form-label" htmlFor="sat-after-date">After Date</label>
+                    <input
+                      id="sat-after-date"
+                      type="date"
+                      className="form-input"
+                      value={afterDate}
+                      onChange={(e) => setAfterDate(e.target.value)}
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="sat-field">
+                    <label className="form-label" htmlFor="sat-before-start">Before Period Start</label>
+                    <input
+                      id="sat-before-start"
+                      type="date"
+                      className="form-input"
+                      value={beforeStartDate}
+                      onChange={(e) => setBeforeStartDate(e.target.value)}
+                    />
+                  </div>
+                  <div className="sat-field">
+                    <label className="form-label" htmlFor="sat-before-end">Before Period End</label>
+                    <input
+                      id="sat-before-end"
+                      type="date"
+                      className="form-input"
+                      value={beforeEndDate}
+                      onChange={(e) => setBeforeEndDate(e.target.value)}
+                    />
+                  </div>
+                  <div className="sat-field">
+                    <label className="form-label" htmlFor="sat-after-start">After Period Start</label>
+                    <input
+                      id="sat-after-start"
+                      type="date"
+                      className="form-input"
+                      value={afterStartDate}
+                      onChange={(e) => setAfterStartDate(e.target.value)}
+                    />
+                  </div>
+                  <div className="sat-field">
+                    <label className="form-label" htmlFor="sat-after-end">After Period End</label>
+                    <input
+                      id="sat-after-end"
+                      type="date"
+                      className="form-input"
+                      value={afterEndDate}
+                      onChange={(e) => setAfterEndDate(e.target.value)}
+                    />
+                  </div>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="sat-field">
+                <label className="form-label">Start Date</label>
                 <input
                   type="date"
                   className="form-input"
-                  value={beforeDate}
-                  onChange={(e) => setBeforeDate(e.target.value)}
+                  value={rangeStartDate}
+                  onChange={(e) => setRangeStartDate(e.target.value)}
                 />
               </div>
               <div className="sat-field">
-                <label className="form-label">After Date</label>
+                <label className="form-label">End Date</label>
                 <input
                   type="date"
                   className="form-input"
-                  value={afterDate}
-                  onChange={(e) => setAfterDate(e.target.value)}
+                  value={rangeEndDate}
+                  onChange={(e) => setRangeEndDate(e.target.value)}
                 />
               </div>
             </>
-          ) : (
-            <div className="sat-field">
-              <label className="form-label">Target Date</label>
-              <input
-                type="date"
-                className="form-input"
-                value={singleDate}
-                onChange={(e) => setSingleDate(e.target.value)}
-              />
-            </div>
           )}
 
-          <div className="sat-field sat-submit-wrap">
+          <div className="sat-field sat-submit-wrap" style={{ display: 'flex', gap: '0.5rem', flexDirection: 'row', flexWrap: 'wrap' }}>
+            {mode === 'single' && (
+              <button
+                type="button"
+                className="secondary-action"
+                disabled={searchingScenes || loading}
+                onClick={handleFindAcquisitions}
+              >
+                {searchingScenes ? '⏳ Searching...' : '🔍 Find Acquisitions'}
+              </button>
+            )}
             <button
               type="button"
               className="primary-action"
@@ -724,6 +1113,62 @@ export default function SatelliteComparePanel({
             >
               {loading ? '⏳ Fetching Imagery...' : mode === 'compare' ? '🛰️ Compare Before & After' : '🛰️ Fetch Satellite Image'}
             </button>
+          </div>
+        </div>
+
+        {selectedBoundary && (
+          <div className="sat-boundary-banner">
+            <div>
+              <strong>🗺️ Geographical Boundary Active:</strong>{' '}
+              <span>{selectedBoundary.name || selectedBoundary.code || 'Custom Region'}</span>{' '}
+              {selectedBoundary.bbox && (
+                <code>[{selectedBoundary.bbox.map((v) => Number(v).toFixed(4)).join(', ')}]</code>
+              )}
+            </div>
+            {onClearBoundary && (
+              <button type="button" className="gis-preset-chip" onClick={() => { onClearBoundary(); setBboxInput(''); }}>
+                ✕ Clear Boundary
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Cloud Cover, Spatial Resolution & Bounding Box Filters */}
+        <div className="sat-filters-bar">
+          <div className="sat-field">
+            <label className="form-label">Max Cloud Cover (%)</label>
+            <select
+              className="form-select"
+              value={maxCloud}
+              onChange={(e) => setMaxCloud(Number(e.target.value))}
+            >
+              <option value={10}>≤ 10% (Clear Sky)</option>
+              <option value={25}>≤ 25% (Default)</option>
+              <option value={50}>≤ 50% (Monsoon)</option>
+              <option value={80}>≤ 80% (All Available)</option>
+            </select>
+          </div>
+          <div className="sat-field">
+            <label className="form-label">Spatial Resolution</label>
+            <select
+              className="form-select"
+              value={resolutionM}
+              onChange={(e) => setResolutionM(Number(e.target.value))}
+            >
+              <option value={10}>10m (High Detail)</option>
+              <option value={20}>20m (Watershed)</option>
+              <option value={60}>60m (Regional)</option>
+              <option value={1.5}>~1.5m (Optical Zoom 16)</option>
+            </select>
+          </div>
+          <div className="sat-field">
+            <label className="form-label">Optional BBox (W,S,E,N)</label>
+            <input
+              className="form-input"
+              value={bboxInput}
+              onChange={(e) => setBboxInput(e.target.value)}
+              placeholder="e.g. 74.40,18.90,74.44,18.94"
+            />
           </div>
         </div>
 
@@ -746,6 +1191,40 @@ export default function SatelliteComparePanel({
           </div>
         )}
 
+        {mode === 'single' && availableScenes && (
+          <div className="sat-acquisitions-box">
+            <div className="sat-acquisitions-head">
+              <strong>Available Acquisition Dates ({availableScenes.count})</strong>
+              <span>{availableScenes.providerName}</span>
+            </div>
+            {availableScenes.scenes?.length > 0 ? (
+              <div className="sat-acquisition-chips">
+                {availableScenes.scenes.map((scene) => (
+                  <button
+                    key={scene.sceneId}
+                    type="button"
+                    className={`gis-preset-chip ${selectedSceneDate === scene.acquisitionDate ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedSceneDate(scene.acquisitionDate);
+                      runSatelliteFetch(latInput, lngInput, 'single', scene.acquisitionDate);
+                    }}
+                    title={scene.sceneId}
+                  >
+                    {scene.acquisitionDate}
+                    {scene.cloudCoverPct !== null && scene.cloudCoverPct !== undefined
+                      ? ` · ${scene.cloudCoverPct}% cloud`
+                      : ''}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="muted-copy" style={{ marginBottom: 0, fontSize: '0.84rem' }}>
+                No satellite acquisitions matched your date range ({rangeStartDate} to {rangeEndDate}) and cloud filter (≤ {maxCloud}%). Try widening the dates or increasing max cloud cover.
+              </p>
+            )}
+          </div>
+        )}
+
         {error && (
           <div className="status-pill needs-review" style={{ marginTop: '0.85rem', padding: '0.65rem 1rem' }}>
             ⚠️ {error}
@@ -753,8 +1232,34 @@ export default function SatelliteComparePanel({
         )}
       </div>
 
+      {/* Loading Skeletons */}
+      {loading && (
+        <div
+          className="sat-results-grid"
+          role="status"
+          aria-busy="true"
+          aria-label="Loading satellite imagery"
+        >
+          {[0, 1].map((idx) => (
+            <article key={idx} className="panel sat-provider-card sat-skeleton-card">
+              <div className="sat-skeleton-header">
+                <div className="sat-skeleton-line wide" />
+                <div className="sat-skeleton-line narrow" />
+              </div>
+              <div className="sat-skeleton-box" />
+              <div className="sat-stats-row">
+                <div className="sat-skeleton-stat" />
+                <div className="sat-skeleton-stat" />
+                <div className="sat-skeleton-stat" />
+                <div className="sat-skeleton-stat" />
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+
       {/* Comparison Results */}
-      {compareData?.errors && (
+      {!loading && compareData?.errors && (
         <div className="status-pill needs-review" style={{ padding: '0.65rem 1rem' }}>
           {Object.entries(compareData.errors).map(([prov, msg]) => (
             <span key={prov}>
@@ -764,10 +1269,10 @@ export default function SatelliteComparePanel({
         </div>
       )}
 
-      {compareData?.providers && (
+      {!loading && compareData?.providers && Object.keys(compareData.providers).length > 0 && (
         <div className={`sat-results-grid ${Object.keys(compareData.providers).length === 1 ? 'single-col' : ''}`}>
           {Object.values(compareData.providers).map((provData) => (
-            <ProviderComparisonCard key={provData.provider} data={provData} />
+            <ProviderComparisonCard key={provData.provider} data={provData} apiBase={apiBase} />
           ))}
         </div>
       )}
@@ -782,6 +1287,12 @@ export default function SatelliteComparePanel({
             </div>
             <span className="status-pill verified">Acquired {singleData.acquisitionDate}</span>
           </div>
+
+          {singleData.metadata?.note && (
+            <div className="status-pill pending" style={{ marginBottom: '0.5rem', lineHeight: 1.4 }}>
+              ℹ️ {singleData.metadata.note}
+            </div>
+          )}
 
           <div className={singleData.ndviImageDataUrl ? 'sat-triptych-grid' : ''}>
             <div className="sat-frame">
@@ -798,18 +1309,22 @@ export default function SatelliteComparePanel({
               <div className="sat-frame">
                 <img src={singleData.ndviImageDataUrl} alt="Sentinel-2 NDVI heatmap" />
                 <div className="sat-frame-caption">
-                  <strong>NDVI Vegetation Index</strong>
-                  <span>Mean: {singleData.ndvi?.mean ?? '—'}</span>
+                  <strong>NDVI Vegetation Index (B08/B04)</strong>
+                  <span>
+                    Mean: {singleData.ndvi?.mean ?? '—'} ({singleData.ndvi?.min ?? '—'}..{singleData.ndvi?.max ?? '—'})
+                  </span>
                 </div>
               </div>
             )}
 
             {singleData.ndwiImageDataUrl && (
               <div className="sat-frame">
-                <img src={singleData.ndwiImageDataUrl} alt="Sentinel-2 NDWI heatmap" />
+                <img src={singleData.ndwiImageDataUrl} alt="Sentinel-2 McFeeters NDWI heatmap" />
                 <div className="sat-frame-caption">
-                  <strong>NDWI Surface Water Index</strong>
-                  <span>Mean: {singleData.ndwi?.mean ?? '—'}</span>
+                  <strong>McFeeters NDWI (B03/B08)</strong>
+                  <span>
+                    Mean: {singleData.ndwi?.mean ?? '—'} ({singleData.ndwi?.min ?? '—'}..{singleData.ndwi?.max ?? '—'})
+                  </span>
                 </div>
               </div>
             )}
@@ -832,8 +1347,127 @@ export default function SatelliteComparePanel({
               </div>
             </div>
           )}
+
+          <div className="sat-stats-row">
+            <div className="sat-stat">
+              <span>Acquisition Timestamp</span>
+              <strong>{singleData.acquisitionDatetime || singleData.acquisitionDate}</strong>
+              <small>Scene: {singleData.sceneId}</small>
+            </div>
+            <div className="sat-stat">
+              <span>Cloud Coverage</span>
+              <strong>
+                {singleData.cloudCoverPct !== null && singleData.cloudCoverPct !== undefined
+                  ? `${singleData.cloudCoverPct}%`
+                  : 'N/A (Mosaic)'}
+              </strong>
+              <small>Auth: {singleData.authMode}</small>
+            </div>
+            <div className="sat-stat">
+              <span>Coordinates &amp; BBox</span>
+              <strong>{singleData.lat.toFixed(4)}, {singleData.lng.toFixed(4)}</strong>
+              <small>[{singleData.bbox?.map((n) => Number(n).toFixed(3)).join(', ')}]</small>
+            </div>
+            <div className="sat-stat">
+              <span>Resolution &amp; Size</span>
+              <strong>{singleData.resolutionMeters}m</strong>
+              <small>{singleData.width}×{singleData.height}px</small>
+            </div>
+          </div>
+
+          {singleData.ndviImageDataUrl && (
+            <>
+              <IndexLegend mode="ndvi" />
+              <div className="sat-ndvi-meta-bar">
+                <span>
+                  Formula: <code>NDVI = (B08 − B04) / (B08 + B04)</code>
+                </span>
+                <a
+                  className="gis-preset-chip"
+                  style={{ textDecoration: 'none' }}
+                  href={`${apiBase}/api/ndvi/raster?lat=${singleData.lat}&lng=${singleData.lng}&date=${singleData.acquisitionDate}&provider=sentinel2`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  ⬇ Download Georeferenced NDVI GeoTIFF
+                </a>
+              </div>
+            </>
+          )}
+
+          {singleData.ndwiImageDataUrl && (
+            <>
+              <IndexLegend mode="ndwi" />
+              <div className="sat-ndvi-meta-bar">
+                <span>
+                  McFeeters <code>NDWI = (B03 − B08) / (B03 + B08)</code>{' '}
+                  <small>(distinct from Xu MNDWI B03/B11 SWIR)</small>
+                </span>
+                <a
+                  className="gis-preset-chip"
+                  style={{ textDecoration: 'none' }}
+                  href={`${apiBase}/api/ndwi/raster?lat=${singleData.lat}&lng=${singleData.lng}&date=${singleData.acquisitionDate}&provider=sentinel2`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  ⬇ Download Georeferenced NDWI GeoTIFF
+                </a>
+              </div>
+            </>
+          )}
+
+          {!singleData.ndviImageDataUrl && !singleData.ndwiImageDataUrl && (
+            <div className="status-pill needs-review" style={{ marginTop: '0.5rem', lineHeight: 1.4 }}>
+              ⚠️ Spectral bands B03 (Green), B04 (Red) &amp; B08 (NIR) missing on this RGB source; NDVI and McFeeters NDWI require genuine Sentinel-2 spectral bands.
+            </div>
+          )}
+
+          {singleData.assetReferences && Object.keys(singleData.assetReferences).length > 0 && (
+            <div className="sat-hotspot-list">
+              {Object.entries(singleData.assetReferences).map(([key, href]) => (
+                <a
+                  key={key}
+                  href={href}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="sat-hotspot-chip"
+                  style={{ textDecoration: 'none' }}
+                >
+                  🔗 {key}
+                </a>
+              ))}
+            </div>
+          )}
         </article>
       )}
+
+      {/* Empty State */}
+      {!loading &&
+        !error &&
+        !singleData &&
+        (!compareData ||
+          (compareData.providers && Object.keys(compareData.providers).length === 0)) && (
+          <div className="panel sat-empty-state">
+            <span className="eyebrow">Ready for Imagery Retrieval</span>
+            <h3>
+              {compareData && Object.keys(compareData.providers || {}).length === 0
+                ? 'No satellite imagery returned for the selected filters'
+                : 'Select a location and time period to inspect satellite imagery'}
+            </h3>
+            <p className="muted-copy">
+              {compareData && Object.keys(compareData.providers || {}).length === 0
+                ? 'Try widening your date periods, raising the maximum cloud threshold, or switching providers.'
+                : 'Pick coordinates, search a watershed place, or draw a boundary on the map, then fetch genuine imagery from Copernicus CDSE or Esri Wayback.'}
+            </p>
+            <button
+              type="button"
+              className="primary-action"
+              onClick={() => runSatelliteFetch()}
+            >
+              {mode === 'compare' ? '🛰️ Load Before & After Imagery' : '🛰️ Load Location Snapshot'}
+            </button>
+          </div>
+        )}
     </section>
   );
 }

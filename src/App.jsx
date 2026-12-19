@@ -2,6 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import Header from './components/Header';
 import SatelliteComparePanel from './components/SatelliteComparePanel';
+import YoloDetectionPanel, {
+  YOLO_CLASS_COLORS,
+  YOLO_TARGET_CLASSES,
+  computeDetectionMetrics,
+} from './components/YoloDetectionPanel';
 
 // In development: API_BASE is '' so requests use Vite dev server proxy (:5501 -> :8000)
 // In production (Vercel): API_BASE uses VITE_API_BASE_URL pointing to the deployed FastAPI backend
@@ -432,6 +437,13 @@ export default function App() {
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitNotice, setSubmitNotice] = useState('');
+  const [yoloRuns, setYoloRuns] = useState([]);
+  const [aiCategoryFilter, setAiCategoryFilter] = useState('all');
+
+  const handleNewYoloRun = (run) => {
+    if (!run) return;
+    setYoloRuns((prev) => [run, ...prev.filter((r) => r.runId !== run.runId)].slice(0, 50));
+  };
 
   // Check backend health & fetch live data
   useEffect(() => {
@@ -443,9 +455,10 @@ export default function App() {
         if (healthRes.ok) {
           if (isMounted) setIsBackendOnline(true);
 
-          const [evidenceRes, metricsRes] = await Promise.all([
+          const [evidenceRes, metricsRes, yoloDetRes] = await Promise.all([
             fetch(`${API_BASE}/api/evidence`),
             fetch(`${API_BASE}/api/metrics`),
+            fetch(`${API_BASE}/api/yolo/detections`),
           ]);
 
           if (evidenceRes.ok) {
@@ -458,6 +471,13 @@ export default function App() {
           if (metricsRes.ok) {
             const mData = await metricsRes.json();
             if (isMounted) setMetrics(mData);
+          }
+
+          if (yoloDetRes && yoloDetRes.ok) {
+            const yData = await yoloDetRes.json();
+            if (isMounted && Array.isArray(yData?.runs)) {
+              setYoloRuns(yData.runs);
+            }
           }
         } else {
           if (isMounted) setIsBackendOnline(false);
@@ -549,6 +569,18 @@ export default function App() {
       assetsTracked: (parseInt(prev.assetsTracked) || 126) + 1,
     }));
 
+    if (createdItem?.yoloStatus === 'completed' && Array.isArray(createdItem.yoloDetections)) {
+      handleNewYoloRun({
+        runId: `EVD-${createdItem.id}`,
+        timestamp: new Date().toISOString(),
+        source: { type: 'uploaded_evidence', evidenceId: createdItem.id, village: createdItem.village },
+        imageDimensions: null,
+        previewDataUrl: submissionPayload.photoBase64 || null,
+        detections: createdItem.yoloDetections,
+        count: createdItem.yoloDetections.length,
+      });
+    }
+
     setIsSubmitting(false);
     setSubmitNotice(`Evidence ${createdItem.id} saved successfully! Automated CV Check: ${createdItem.status}`);
 
@@ -584,7 +616,16 @@ export default function App() {
         )}
 
         {currentPage === 'dashboard' && (
-          <Dashboard evidenceItems={evidenceList} metrics={metrics} onNavigate={navigate} />
+          <Dashboard
+            evidenceItems={evidenceList}
+            metrics={metrics}
+            gps={formData.gps}
+            yoloRuns={yoloRuns}
+            aiCategoryFilter={aiCategoryFilter}
+            onCategoryFilterChange={setAiCategoryFilter}
+            onNewYoloRun={handleNewYoloRun}
+            onNavigate={navigate}
+          />
         )}
 
         {currentPage === 'evidence' && (
@@ -593,6 +634,7 @@ export default function App() {
             setFormData={setFormData}
             onSubmit={handleSubmitEvidence}
             isSubmitting={isSubmitting}
+            onNewYoloRun={handleNewYoloRun}
             onNavigate={navigate}
           />
         )}
@@ -601,6 +643,9 @@ export default function App() {
           <MapPage
             evidenceItems={evidenceList}
             formData={formData}
+            yoloRuns={yoloRuns}
+            aiCategoryFilter={aiCategoryFilter}
+            onCategoryFilterChange={setAiCategoryFilter}
             onUpdateGps={(newGps) => setFormData((prev) => ({ ...prev, gps: newGps }))}
             onNavigate={navigate}
           />
@@ -613,6 +658,10 @@ export default function App() {
             error={indicesError}
             onRetry={() => loadIndices(true)}
             gps={formData.gps}
+            yoloRuns={yoloRuns}
+            aiCategoryFilter={aiCategoryFilter}
+            onCategoryFilterChange={setAiCategoryFilter}
+            onNewYoloRun={handleNewYoloRun}
             onUpdateGps={(newGps) => setFormData((prev) => ({ ...prev, gps: newGps }))}
           />
         )}
@@ -626,7 +675,102 @@ export default function App() {
 // ---------------------------------------------------------------------------
 // Dashboard Screen
 // ---------------------------------------------------------------------------
-function Dashboard({ evidenceItems, metrics, onNavigate }) {
+const NDVI_LEGEND_SCALE = [
+  { key: 'water_non_veg', label: 'Water (<0.00)', color: '#195faa' },
+  { key: 'barren_soil', label: 'Barren (0.00–0.15)', color: '#b4825a' },
+  { key: 'sparse_veg', label: 'Sparse (0.15–0.30)', color: '#eab308' },
+  { key: 'moderate_veg', label: 'Moderate (0.30–0.55)', color: '#4ade80' },
+  { key: 'dense_canopy', label: 'Dense Canopy (0.55–1.00)', color: '#147d2d' },
+];
+
+const NDWI_LEGEND_SCALE = [
+  { key: 'dry_upland', label: 'Dry Upland (<-0.30)', color: '#9b694b' },
+  { key: 'low_moisture', label: 'Bare Soil (-0.30–-0.05)', color: '#b8ab96' },
+  { key: 'wet_margin', label: 'Moist Margin (-0.05–0.05)', color: '#67e8f9' },
+  { key: 'shallow_water', label: 'Shallow Water (0.05–0.25)', color: '#38bdf8' },
+  { key: 'open_water', label: 'Open Water (0.25–1.00)', color: '#0f4bb9' },
+];
+
+const CHANGE_LEGEND_SCALE = [
+  { key: 'veg_gain', label: 'Veg Increase (+ΔNDVI)', color: '#16a34a' },
+  { key: 'veg_loss', label: 'Veg Decrease (−ΔNDVI)', color: '#dc2626' },
+  { key: 'water_gain', label: 'Water Gain (+ΔNDWI)', color: '#0284c7' },
+  { key: 'water_loss', label: 'Water Loss (−ΔNDWI)', color: '#ea580c' },
+  { key: 'stable', label: 'Stable / Uncertainty', color: '#94a3b8' },
+];
+
+function Dashboard({
+  evidenceItems,
+  metrics,
+  gps,
+  yoloRuns = [],
+  aiCategoryFilter = 'all',
+  onCategoryFilterChange,
+  onNewYoloRun,
+  onNavigate,
+}) {
+  const [dashLat, dashLng] = parseGpsCoordinates(gps);
+  const [ndviOverview, setNdviOverview] = useState(null);
+  const [ndviLoading, setNdviLoading] = useState(false);
+  const [ndviError, setNdviError] = useState('');
+  const [ndwiOverview, setNdwiOverview] = useState(null);
+  const [ndwiLoading, setNdwiLoading] = useState(false);
+  const [ndwiError, setNdwiError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    setNdviLoading(true);
+    setNdviError('');
+    setNdwiLoading(true);
+    setNdwiError('');
+
+    fetch(`${API_BASE}/api/ndvi/analyze?lat=${dashLat}&lng=${dashLng}&provider=sentinel2&radius_km=1.5&max_cloud=30`)
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || `HTTP ${res.status}`);
+        }
+        return data;
+      })
+      .then((data) => {
+        if (active) setNdviOverview(data);
+      })
+      .catch((err) => {
+        if (active) {
+          setNdviOverview(null);
+          setNdviError(err.message || 'Unable to compute Sentinel-2 NDVI for this location.');
+        }
+      })
+      .finally(() => {
+        if (active) setNdviLoading(false);
+      });
+
+    fetch(`${API_BASE}/api/ndwi/analyze?lat=${dashLat}&lng=${dashLng}&provider=sentinel2&radius_km=1.5&max_cloud=30`)
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || `HTTP ${res.status}`);
+        }
+        return data;
+      })
+      .then((data) => {
+        if (active) setNdwiOverview(data);
+      })
+      .catch((err) => {
+        if (active) {
+          setNdwiOverview(null);
+          setNdwiError(err.message || 'Unable to compute Sentinel-2 NDWI for this location.');
+        }
+      })
+      .finally(() => {
+        if (active) setNdwiLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [dashLat, dashLng]);
+
   return (
     <section className="page-grid">
       <div className="intro-panel">
@@ -669,6 +813,227 @@ function Dashboard({ evidenceItems, metrics, onNavigate }) {
         <EvidenceTable items={evidenceItems} />
       </div>
 
+      <YoloDetectionPanel
+        apiBase={API_BASE}
+        gps={gps}
+        eyebrow="YOLOv11 Environmental Detection Dashboard"
+        title="Live AI Object Detection & Category Summary"
+        externalRuns={yoloRuns}
+        externalCategoryFilter={aiCategoryFilter}
+        onCategoryFilterChange={onCategoryFilterChange}
+        onDetectionComplete={onNewYoloRun}
+        onViewOnMap={() => onNavigate('map')}
+      />
+
+      <div className="panel wide">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">Sentinel-2 B08 / B04 Spectral Monitoring</span>
+            <h2>Live Watershed Vegetation Health (NDVI)</h2>
+          </div>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button className="secondary-action" type="button" onClick={() => onNavigate('map')}>
+              🗺️ View NDVI Map Overlay
+            </button>
+            <button className="text-button" type="button" onClick={() => onNavigate('analysis')}>
+              Historical NDVI Compare →
+            </button>
+          </div>
+        </div>
+
+        {ndviLoading ? (
+          <p className="muted-copy">Computing Sentinel-2 NDVI = (B08 − B04) / (B08 + B04) for {dashLat.toFixed(4)}, {dashLng.toFixed(4)}...</p>
+        ) : ndviError ? (
+          <div className="status-pill needs-review" style={{ padding: '0.65rem 1rem' }}>
+            ⚠️ {ndviError}
+          </div>
+        ) : ndviOverview?.ndvi ? (
+          <div className="dash-ndvi-grid">
+            <div className="dash-ndvi-preview">
+              {ndviOverview.ndviImageDataUrl && (
+                <img
+                  src={ndviOverview.ndviImageDataUrl}
+                  alt={`Sentinel-2 NDVI map for ${dashLat.toFixed(4)}, ${dashLng.toFixed(4)}`}
+                />
+              )}
+              <small>
+                {ndviOverview.sceneId} · Acquired {ndviOverview.acquisitionDate}
+              </small>
+            </div>
+            <div className="dash-ndvi-meta">
+              <div className="sat-stats-row">
+                <div className="sat-stat">
+                  <span>Mean NDVI</span>
+                  <strong>{ndviOverview.ndvi.mean ?? '—'}</strong>
+                  <small>{ndviOverview.catchmentHealth}</small>
+                </div>
+                <div className="sat-stat">
+                  <span>NDVI Range</span>
+                  <strong>{ndviOverview.ndvi.min ?? '—'} .. {ndviOverview.ndvi.max ?? '—'}</strong>
+                  <small>Valid pixels: {ndviOverview.ndvi.validPixelPct}%</small>
+                </div>
+                <div className="sat-stat">
+                  <span>Coordinates</span>
+                  <strong>{dashLat.toFixed(4)}, {dashLng.toFixed(4)}</strong>
+                  <small>{ndviOverview.georeference?.crs}</small>
+                </div>
+                <div className="sat-stat">
+                  <span>Spectral Formula</span>
+                  <strong>(B08 − B04)/(B08 + B04)</strong>
+                  <small>{ndviOverview.resolutionMeters}m Sentinel-2 L2A</small>
+                </div>
+              </div>
+
+              {ndviOverview.vegetationDensity && (
+                <div className="sat-cover-strip" style={{ marginTop: '0.75rem' }}>
+                  <div className="sat-cover-bar">
+                    {NDVI_LEGEND_SCALE.map((cls) => (
+                      <span
+                        key={cls.key}
+                        style={{
+                          width: `${ndviOverview.vegetationDensity[cls.key] || 0}%`,
+                          background: cls.color,
+                        }}
+                        title={`${cls.label}: ${ndviOverview.vegetationDensity[cls.key] || 0}%`}
+                      />
+                    ))}
+                  </div>
+                  <div className="sat-legend" aria-label="Dashboard NDVI vegetation density legend">
+                    {NDVI_LEGEND_SCALE.map((cls) => (
+                      <span key={cls.key}>
+                        <i style={{ background: cls.color }} />
+                        {cls.label}: <strong>{ndviOverview.vegetationDensity[cls.key] ?? 0}%</strong>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {ndviOverview.geotiffDownloadUrl && (
+                <div style={{ marginTop: '0.75rem' }}>
+                  <a
+                    className="gis-preset-chip"
+                    style={{ textDecoration: 'none' }}
+                    href={`${API_BASE}${ndviOverview.geotiffDownloadUrl}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    ⬇ Download Georeferenced NDVI GeoTIFF
+                  </a>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="panel wide">
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">McFeeters NDWI (B03 Green / B08 NIR · 10m)</span>
+            <h2>Live Surface Water Index (NDWI)</h2>
+          </div>
+          <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button className="secondary-action" type="button" onClick={() => onNavigate('map')}>
+              💧 View NDWI Map Layer
+            </button>
+            <button className="text-button" type="button" onClick={() => onNavigate('analysis')}>
+              Historical Water Compare →
+            </button>
+          </div>
+        </div>
+
+        <p className="muted-copy" style={{ marginBottom: '0.75rem', fontSize: '0.84rem' }}>
+          Uses McFeeters <code>NDWI = (B03 − B08) / (B03 + B08)</code> at native 10m Sentinel-2 resolution
+          (distinct from Xu MNDWI <code>(B03 − B11) / (B03 + B11)</code> which swaps NIR for 20m SWIR-1 to suppress urban glare).
+        </p>
+
+        {ndwiLoading ? (
+          <p className="muted-copy">Computing McFeeters NDWI = (B03 − B08) / (B03 + B08) for {dashLat.toFixed(4)}, {dashLng.toFixed(4)}...</p>
+        ) : ndwiError ? (
+          <div className="status-pill needs-review" style={{ padding: '0.65rem 1rem' }}>
+            ⚠️ {ndwiError}
+          </div>
+        ) : ndwiOverview?.ndwi ? (
+          <div className="dash-ndvi-grid">
+            <div className="dash-ndvi-preview">
+              {ndwiOverview.ndwiImageDataUrl && (
+                <img
+                  src={ndwiOverview.ndwiImageDataUrl}
+                  alt={`Sentinel-2 McFeeters NDWI map for ${dashLat.toFixed(4)}, ${dashLng.toFixed(4)}`}
+                />
+              )}
+              <small>
+                {ndwiOverview.sceneId} · Acquired {ndwiOverview.acquisitionDate}
+              </small>
+            </div>
+            <div className="dash-ndvi-meta">
+              <div className="sat-stats-row">
+                <div className="sat-stat">
+                  <span>Mean NDWI</span>
+                  <strong>{ndwiOverview.ndwi.mean ?? '—'}</strong>
+                  <small>{ndwiOverview.waterAssessment}</small>
+                </div>
+                <div className="sat-stat">
+                  <span>NDWI Range</span>
+                  <strong>{ndwiOverview.ndwi.min ?? '—'} .. {ndwiOverview.ndwi.max ?? '—'}</strong>
+                  <small>Water &gt;0: {ndwiOverview.waterSurfacePct}% area</small>
+                </div>
+                <div className="sat-stat">
+                  <span>Coordinates</span>
+                  <strong>{dashLat.toFixed(4)}, {dashLng.toFixed(4)}</strong>
+                  <small>{ndwiOverview.georeference?.crs}</small>
+                </div>
+                <div className="sat-stat">
+                  <span>McFeeters Formula</span>
+                  <strong>(B03 − B08)/(B03 + B08)</strong>
+                  <small>{ndwiOverview.resolutionMeters}m Green &amp; NIR</small>
+                </div>
+              </div>
+
+              {ndwiOverview.waterDistribution && (
+                <div className="sat-cover-strip" style={{ marginTop: '0.75rem' }}>
+                  <div className="sat-cover-bar">
+                    {NDWI_LEGEND_SCALE.map((cls) => (
+                      <span
+                        key={cls.key}
+                        style={{
+                          width: `${ndwiOverview.waterDistribution[cls.key] || 0}%`,
+                          background: cls.color,
+                        }}
+                        title={`${cls.label}: ${ndwiOverview.waterDistribution[cls.key] || 0}%`}
+                      />
+                    ))}
+                  </div>
+                  <div className="sat-legend" aria-label="Dashboard NDWI water index legend">
+                    {NDWI_LEGEND_SCALE.map((cls) => (
+                      <span key={cls.key}>
+                        <i style={{ background: cls.color }} />
+                        {cls.label}: <strong>{ndwiOverview.waterDistribution[cls.key] ?? 0}%</strong>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {ndwiOverview.geotiffDownloadUrl && (
+                <div style={{ marginTop: '0.75rem' }}>
+                  <a
+                    className="gis-preset-chip"
+                    style={{ textDecoration: 'none' }}
+                    href={`${API_BASE}${ndwiOverview.geotiffDownloadUrl}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    ⬇ Download Georeferenced NDWI GeoTIFF
+                  </a>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
       <div className="panel workflow-panel">
         <span className="eyebrow">Integrated Pipeline</span>
         <h2>End-to-End Monitoring Architecture</h2>
@@ -701,8 +1066,37 @@ function MetricCard({ label, value, trend }) {
 // ---------------------------------------------------------------------------
 // Evidence Capture Page
 // ---------------------------------------------------------------------------
-function EvidencePage({ formData, setFormData, onSubmit, isSubmitting, onNavigate }) {
+function EvidencePage({ formData, setFormData, onSubmit, isSubmitting, onNewYoloRun, onNavigate }) {
   const [gpsStatus, setGpsStatus] = useState('');
+  const [uploadYoloLoading, setUploadYoloLoading] = useState(false);
+  const [uploadYoloError, setUploadYoloError] = useState('');
+  const [uploadYoloResult, setUploadYoloResult] = useState(null);
+
+  const runUploadPhotoYolo = async () => {
+    if (!formData.photoPreview) return;
+    setUploadYoloLoading(true);
+    setUploadYoloError('');
+    try {
+      const res = await fetch(`${API_BASE}/api/yolo/detect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: formData.photoPreview,
+          gps: formData.gps,
+          confThreshold: 0.25,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const runRecord = { ...data, previewDataUrl: formData.photoPreview };
+      setUploadYoloResult(runRecord);
+      if (onNewYoloRun) onNewYoloRun(runRecord);
+    } catch (err) {
+      setUploadYoloError(err.message || 'YOLOv11 detection unavailable.');
+    } finally {
+      setUploadYoloLoading(false);
+    }
+  };
 
   const updateField = (field, value) => {
     setFormData((data) => ({ ...data, [field]: value }));
@@ -931,6 +1325,28 @@ function EvidencePage({ formData, setFormData, onSubmit, isSubmitting, onNavigat
                     </span>
                   </div>
                 )}
+
+                <div style={{ marginTop: '0.6rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="secondary-action"
+                    style={{ fontSize: '0.82rem', padding: '0.4rem 0.85rem' }}
+                    disabled={uploadYoloLoading}
+                    onClick={runUploadPhotoYolo}
+                  >
+                    {uploadYoloLoading ? '⏳ Running YOLOv11...' : '🔎 Detect Objects (YOLOv11)'}
+                  </button>
+                  {uploadYoloResult && (
+                    <span className="status-pill verified">
+                      ✓ {uploadYoloResult.count} object{uploadYoloResult.count === 1 ? '' : 's'} detected
+                    </span>
+                  )}
+                </div>
+                {uploadYoloError && (
+                  <div className="status-pill needs-review" style={{ marginTop: '0.5rem', padding: '0.45rem 0.75rem' }}>
+                    ⚠️ {uploadYoloError}
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -958,26 +1374,44 @@ function EvidencePage({ formData, setFormData, onSubmit, isSubmitting, onNavigat
 // ---------------------------------------------------------------------------
 // Geo Map Screen (Google Earth Engine & Spatial GIS Viewer)
 // ---------------------------------------------------------------------------
-function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
+function MapPage({
+  evidenceItems,
+  formData,
+  yoloRuns = [],
+  aiCategoryFilter = 'all',
+  onCategoryFilterChange,
+  onUpdateGps,
+  onNavigate,
+}) {
   const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const activeGpsMarkerRef = useRef(null);
   const accuracyCircleRef = useRef(null);
   const watershedLayerRef = useRef(null);
   const ndviLayerRef = useRef(null);
+  const ndwiLayerRef = useRef(null);
+  const changeLayerRef = useRef(null);
+  const aiDetectionsLayerRef = useRef(null);
   const assetsLayerRef = useRef(null);
   const googleSatLayerRef = useRef(null);
 
   const [activeLayers, setActiveLayers] = useState({
     watershed: true,
     ndvi: true,
+    ndwi: false,
+    change: true,
+    aiDetections: true,
     assets: true,
     satellite: true,
   });
 
   const [selectedPoint, setSelectedPoint] = useState(null);
+  const [selectedBoundary, setSelectedBoundary] = useState(null);
   const [gisStatus, setGisStatus] = useState(null);
   const [watershedsGeoJson, setWatershedsGeoJson] = useState(null);
+  const [storedAiDetections, setStoredAiDetections] = useState([]);
+  const [mapSpatialSummary, setMapSpatialSummary] = useState(null);
+  const [mapSpatialLoading, setMapSpatialLoading] = useState(false);
   const [mapSatSnapshot, setMapSatSnapshot] = useState(null);
   const [mapSatLoading, setMapSatLoading] = useState(false);
   const [mapSatError, setMapSatError] = useState('');
@@ -989,6 +1423,18 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
     message: '',
   });
   const [eeTelemetry, setEeTelemetry] = useState(null);
+  const [ndviRaster, setNdviRaster] = useState(null);
+  const [ndviLoading, setNdviLoading] = useState(false);
+  const [ndviError, setNdviError] = useState('');
+  const [ndviOpacity, setNdviOpacity] = useState(0.74);
+  const [ndwiRaster, setNdwiRaster] = useState(null);
+  const [ndwiLoading, setNdwiLoading] = useState(false);
+  const [ndwiError, setNdwiError] = useState('');
+  const [changeBeforeDate, setChangeBeforeDate] = useState('2020-02-15');
+  const [changeAfterDate, setChangeAfterDate] = useState('2025-02-15');
+  const [changeRaster, setChangeRaster] = useState(null);
+  const [changeLoading, setChangeLoading] = useState(false);
+  const [changeError, setChangeError] = useState('');
 
   // Fetch Earth Engine + PostGIS / GIS Engine status & GeoJSON watersheds
   useEffect(() => {
@@ -1010,17 +1456,154 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
         if (data?.type === 'FeatureCollection') setWatershedsGeoJson(data);
       })
       .catch(() => {});
+
+    fetch(`${API_BASE}/api/gis/detections`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.type === 'FeatureCollection' && Array.isArray(data.features)) {
+          const normalized = data.features
+            .map((feat) => {
+              const p = feat?.properties || {};
+              if (p.centerLat == null || p.centerLng == null) return null;
+              return {
+                id: feat.id || p.id,
+                runId: p.runId,
+                classId: p.classId,
+                targetClassKey: p.targetClassKey,
+                targetClassLabel: p.label,
+                label: p.label,
+                confidence: p.confidence,
+                geo: {
+                  centerLat: p.centerLat,
+                  centerLng: p.centerLng,
+                  bbox: p.bbox || null,
+                  mode: p.georeferenceMode || 'point_geotag',
+                  areaHectares: p.areaHectares ?? null,
+                },
+                watershedCode: p.watershedCode || null,
+              };
+            })
+            .filter(Boolean);
+          setStoredAiDetections(normalized);
+        }
+      })
+      .catch(() => {});
   }, []);
 
-  // Fetch NDVI & spectral telemetry whenever GPS changes
+  // Fetch genuine Sentinel-2 NDVI & McFeeters NDWI rasters whenever GPS changes
+  const fetchMapSpectralRasters = (lat, lng, bboxOverride = null) => {
+    setNdviLoading(true);
+    setNdviError('');
+    setNdwiLoading(true);
+    setNdwiError('');
+    const params = new URLSearchParams({
+      lat: String(lat),
+      lng: String(lng),
+      provider: 'sentinel2',
+      radius_km: '1.5',
+      max_cloud: '30',
+    });
+    if (bboxOverride && Array.isArray(bboxOverride) && bboxOverride.length === 4) {
+      params.set('bbox', bboxOverride.join(','));
+    }
+
+    fetch(`${API_BASE}/api/ndvi/analyze?${params.toString()}`)
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        return data;
+      })
+      .then((data) => {
+        setNdviRaster(data);
+        setEeTelemetry({
+          lat,
+          lng,
+          ndvi: data.ndvi?.mean ?? null,
+          catchment_health: data.catchmentHealth,
+          source: data.bandProvenance?.nirBand ? 'Sentinel-2 L2A (B08 / B04)' : 'Sentinel-2 L2A',
+        });
+      })
+      .catch((err) => {
+        setNdviRaster(null);
+        setNdviError(err.message || 'Sentinel-2 B08/B04 NDVI data unavailable for this coordinate.');
+      })
+      .finally(() => setNdviLoading(false));
+
+    fetch(`${API_BASE}/api/ndwi/analyze?${params.toString()}`)
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        return data;
+      })
+      .then((data) => setNdwiRaster(data))
+      .catch((err) => {
+        setNdwiRaster(null);
+        setNdwiError(err.message || 'Sentinel-2 B03/B08 NDWI data unavailable for this coordinate.');
+      })
+      .finally(() => setNdwiLoading(false));
+  };
+
+  const runMapChangeDetection = (lat, lng, bboxOverride = null) => {
+    setChangeLoading(true);
+    setChangeError('');
+    const params = new URLSearchParams({
+      lat: String(lat),
+      lng: String(lng),
+      before_date: changeBeforeDate,
+      after_date: changeAfterDate,
+      provider: 'sentinel2',
+      radius_km: '1.5',
+      max_cloud: '25',
+    });
+    if (bboxOverride && Array.isArray(bboxOverride) && bboxOverride.length === 4) {
+      params.set('bbox', bboxOverride.join(','));
+    }
+    fetch(`${API_BASE}/api/change-detection/analyze?${params.toString()}`)
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        return data;
+      })
+      .then((data) => setChangeRaster(data))
+      .catch((err) => {
+        setChangeRaster(null);
+        setChangeError(err.message || 'Change detection analysis unavailable.');
+      })
+      .finally(() => setChangeLoading(false));
+  };
+
   useEffect(() => {
     const coords = parseGpsCoordinates(formData?.gps);
     if (!coords) return;
     const [lat, lng] = coords;
-    fetch(`${API_BASE}/api/earthengine/ndvi?lat=${lat}&lng=${lng}`)
-      .then((res) => res.json())
-      .then((data) => setEeTelemetry(data))
-      .catch((e) => console.warn('Telemetry error:', e));
+    fetchMapSpectralRasters(lat, lng, selectedBoundary?.bbox || null);
+
+    Promise.all([
+      fetch(`${API_BASE}/api/gis/point-lookup?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+      fetch(`${API_BASE}/api/gis/transform?lng=${encodeURIComponent(lng)}&lat=${encodeURIComponent(lat)}&src_crs=EPSG:4326&dst_crs=AUTO_UTM`)
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+    ]).then(([ptInfo, utmInfo]) => {
+      if (!ptInfo && !utmInfo) return;
+      setMapSpatialSummary((prev) => {
+        if (prev && prev.mode !== 'point') {
+          return { ...prev, utmOutput: utmInfo?.output || prev.utmOutput };
+        }
+        return {
+          mode: 'point',
+          label: ptInfo?.containsPoint
+            ? `${ptInfo.watershed?.name} (${ptInfo.watershed?.code})`
+            : ptInfo?.watershed?.name
+              ? `Nearest: ${ptInfo.watershed.name} (+${ptInfo.distanceKm} km)`
+              : 'WGS84 Coordinate',
+          areaHectares: ptInfo?.watershed?.areaHectares ?? null,
+          watershedsCount: ptInfo?.containsPoint ? 1 : 0,
+          utmOutput: utmInfo?.output || null,
+        };
+      });
+    });
   }, [formData?.gps]);
 
   // Initialize Leaflet Map
@@ -1072,6 +1655,48 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
             `<span style="color:#64748b">${p.description || p.region || ''}</span><br/>` +
             `<small>Code: <code>${p.code || ''}</code> • Area: <b>${p.areaHectares ?? '—'} Ha</b> • Assets: <b>${p.assetCount ?? 0}</b></small>`
           );
+          layer.on('click', () => {
+            const b = layer.getBounds();
+            const bboxArr = [
+              Number(b.getWest().toFixed(6)),
+              Number(b.getSouth().toFixed(6)),
+              Number(b.getEast().toFixed(6)),
+              Number(b.getNorth().toFixed(6)),
+            ];
+            setSelectedBoundary({
+              name: p.name || 'Watershed Basin',
+              code: p.code || '',
+              geometry: feature.geometry,
+              bbox: bboxArr,
+            });
+            const c = b.getCenter();
+            setMapSpatialLoading(true);
+            Promise.all([
+              fetch(`${API_BASE}/api/gis/intersect`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ geometry: feature.geometry }),
+              })
+                .then((res) => (res.ok ? res.json() : null))
+                .catch(() => null),
+              fetch(`${API_BASE}/api/gis/transform?lng=${encodeURIComponent(c.lng.toFixed(6))}&lat=${encodeURIComponent(c.lat.toFixed(6))}&src_crs=EPSG:4326&dst_crs=AUTO_UTM`)
+                .then((res) => (res.ok ? res.json() : null))
+                .catch(() => null),
+            ])
+              .then(([inter, utmInfo]) => {
+                if (!inter) return;
+                setMapSpatialSummary({
+                  mode: 'polygon_intersect',
+                  label: p.name || p.code || 'Watershed Basin',
+                  areaHectares: inter.queryAreaHectares,
+                  watershedsCount: inter.intersectingWatersheds?.length ?? 1,
+                  evidenceCount: inter.containedEvidenceCount ?? 0,
+                  aiDetectionsCount: inter.intersectingAiDetectionsCount ?? 0,
+                  utmOutput: utmInfo?.output || null,
+                });
+              })
+              .finally(() => setMapSpatialLoading(false));
+          });
         },
       });
       watershedGroup.addLayer(geoLayer);
@@ -1099,36 +1724,22 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
 
     watershedGroup.addTo(map);
 
-    // Sentinel-2 False-Color NDVI Overlay Zones
+    // Georeferenced Sentinel-2 NDVI & McFeeters NDWI Raster Layers
     const ndviGroup = L.featureGroup();
     ndviLayerRef.current = ndviGroup;
+    if (activeLayers.ndvi) ndviGroup.addTo(map);
 
-    const ndviCentres = [
-      { coords: [18.9186, 74.4172], name: 'Ralegan Siddhi (MH)', ndvi: '+0.48' },
-      { coords: [19.0345, 74.5986], name: 'Hiware Bazar (MH)', ndvi: '+0.52' },
-      { coords: [17.3667, 78.1167], name: 'Kothapally ICRISAT (TS)', ndvi: '+0.56' },
-      { coords: [22.0325, 71.2053], name: 'Jasdan Saurashtra (GJ)', ndvi: '+0.44' },
-      { coords: [27.1856, 76.2418], name: 'Arvari Basin (RJ)', ndvi: '+0.39' },
-      { coords: [26.6021, 75.2981], name: 'Laporiya Chauka (RJ)', ndvi: '+0.41' },
-      { coords: [29.5982, 79.6453], name: 'Almora Kosi (UK)', ndvi: '+0.62' },
-      { coords: [30.7932, 76.9048], name: 'Sukhomajri (HR)', ndvi: '+0.54' },
-      { coords: [14.4136, 77.7214], name: 'Anantapur (AP)', ndvi: '+0.36' },
-      { coords: [24.5748, 80.8321], name: 'Satna Nagod (MP)', ndvi: '+0.43' },
-    ];
+    const ndwiGroup = L.featureGroup();
+    ndwiLayerRef.current = ndwiGroup;
+    if (activeLayers.ndwi) ndwiGroup.addTo(map);
 
-    ndviCentres.forEach((zone) => {
-      const circle = L.circle(zone.coords, {
-        radius: 1400,
-        color: '#22c55e',
-        weight: 1.5,
-        fillColor: '#22c55e',
-        fillOpacity: 0.20,
-      }).bindPopup(
-        `<div><strong>Sentinel-2 NDVI Catchment Zone: ${zone.name}</strong><br/>Post-Monsoon Mean NDVI: <strong>${zone.ndvi}</strong></div>`
-      );
-      ndviGroup.addLayer(circle);
-    });
-    ndviGroup.addTo(map);
+    const changeGroup = L.featureGroup();
+    changeLayerRef.current = changeGroup;
+    if (activeLayers.change) changeGroup.addTo(map);
+
+    const aiGroup = L.featureGroup();
+    aiDetectionsLayerRef.current = aiGroup;
+    if (activeLayers.aiDetections) aiGroup.addTo(map);
 
     // Asset Markers Group
     const assetsGroup = L.layerGroup();
@@ -1273,6 +1884,173 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
     }
   }, [formData?.gps]);
 
+  // Synchronize georeferenced Sentinel-2 NDVI raster overlay on the Leaflet map
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    const ndviGroup = ndviLayerRef.current;
+    if (!map || !ndviGroup) return;
+
+    ndviGroup.clearLayers();
+    if (ndviRaster?.ndviImageDataUrl && ndviRaster?.georeference?.leafletBounds) {
+      const bounds = ndviRaster.georeference.leafletBounds;
+      L.imageOverlay(ndviRaster.ndviImageDataUrl, bounds, {
+        opacity: ndviOpacity,
+        interactive: false,
+      }).addTo(ndviGroup);
+
+      L.rectangle(bounds, {
+        color: '#15803d',
+        weight: 1.5,
+        dashArray: '4, 4',
+        fillOpacity: 0,
+      })
+        .bindPopup(
+          `<div><strong>Sentinel-2 NDVI Raster (${ndviRaster.acquisitionDate})</strong><br/>` +
+            `Formula: (B08 − B04)/(B08 + B04)<br/>` +
+            `Mean NDVI: <strong>${ndviRaster.ndvi?.mean ?? '—'}</strong> (Min ${ndviRaster.ndvi?.min ?? '—'} .. Max ${ndviRaster.ndvi?.max ?? '—'})</div>`
+        )
+        .addTo(ndviGroup);
+
+      if (activeLayers.ndvi && !map.hasLayer(ndviGroup)) {
+        map.addLayer(ndviGroup);
+      }
+    }
+  }, [ndviRaster, ndviOpacity, activeLayers.ndvi]);
+
+  // Synchronize georeferenced McFeeters NDWI raster overlay on the Leaflet map
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    const ndwiGroup = ndwiLayerRef.current;
+    if (!map || !ndwiGroup) return;
+
+    ndwiGroup.clearLayers();
+    if (ndwiRaster?.ndwiImageDataUrl && ndwiRaster?.georeference?.leafletBounds) {
+      const bounds = ndwiRaster.georeference.leafletBounds;
+      L.imageOverlay(ndwiRaster.ndwiImageDataUrl, bounds, {
+        opacity: ndviOpacity,
+        interactive: false,
+      }).addTo(ndwiGroup);
+
+      L.rectangle(bounds, {
+        color: '#0284c7',
+        weight: 1.5,
+        dashArray: '4, 4',
+        fillOpacity: 0,
+      })
+        .bindPopup(
+          `<div><strong>McFeeters Sentinel-2 NDWI (${ndwiRaster.acquisitionDate})</strong><br/>` +
+            `Formula: (B03 − B08)/(B03 + B08)<br/>` +
+            `Mean NDWI: <strong>${ndwiRaster.ndwi?.mean ?? '—'}</strong> · Water (&gt;0): <strong>${ndwiRaster.waterSurfacePct}%</strong></div>`
+        )
+        .addTo(ndwiGroup);
+
+      if (activeLayers.ndwi && !map.hasLayer(ndwiGroup)) {
+        map.addLayer(ndwiGroup);
+      }
+    }
+  }, [ndwiRaster, ndviOpacity, activeLayers.ndwi]);
+
+  // Synchronize georeferenced Environmental Change Detection layer on Leaflet map
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    const changeGroup = changeLayerRef.current;
+    if (!map || !changeGroup) return;
+
+    changeGroup.clearLayers();
+    const chgImg = changeRaster?.visualizations?.classifiedChangeImageDataUrl;
+    const chgBounds = changeRaster?.georeference?.leafletBounds;
+    if (chgImg && chgBounds) {
+      L.imageOverlay(chgImg, chgBounds, {
+        opacity: Math.min(0.95, ndviOpacity + 0.1),
+        interactive: false,
+      }).addTo(changeGroup);
+
+      const areaStats = changeRaster.areaStats || {};
+      L.rectangle(chgBounds, {
+        color: '#ea580c',
+        weight: 2,
+        dashArray: '5, 5',
+        fillOpacity: 0,
+      })
+        .bindPopup(
+          `<div><strong>${changeRaster.classification}</strong><br/>` +
+            `${changeRaster.before?.acquisitionDate} → ${changeRaster.after?.acquisitionDate}<br/>` +
+            `Veg Gain: <strong>+${areaStats.vegetationIncreaseHectares} ha</strong> · Veg Loss: <strong>−${areaStats.vegetationDecreaseHectares} ha</strong><br/>` +
+            `Water Gain: <strong>+${areaStats.waterGainHectares} ha</strong> · Water Loss: <strong>−${areaStats.waterLossHectares} ha</strong></div>`
+        )
+        .addTo(changeGroup);
+
+      if (activeLayers.change && !map.hasLayer(changeGroup)) {
+        map.addLayer(changeGroup);
+      }
+    }
+  }, [changeRaster, ndviOpacity, activeLayers.change]);
+
+  const mapAiMetrics = useMemo(() => computeDetectionMetrics(yoloRuns), [yoloRuns]);
+  const mapCombinedAiDetections = useMemo(() => {
+    const merged = [...mapAiMetrics.flattened];
+    const seenIds = new Set(merged.map((d) => `${d.runId || ''}_${d.id || ''}`));
+    storedAiDetections.forEach((d) => {
+      const key = `${d.runId || ''}_${d.id || ''}`;
+      if (!seenIds.has(d.id) && !seenIds.has(key)) {
+        seenIds.add(d.id);
+        merged.push(d);
+      }
+    });
+    return merged;
+  }, [mapAiMetrics.flattened, storedAiDetections]);
+
+  const mapVisibleAiDetections = useMemo(() => {
+    return mapCombinedAiDetections.filter((det) => {
+      const hasGeo = det.geo && det.geo.centerLat != null && det.geo.centerLng != null;
+      if (!hasGeo) return false;
+      if (aiCategoryFilter === 'all') return true;
+      return det.targetClassKey === aiCategoryFilter;
+    });
+  }, [mapCombinedAiDetections, aiCategoryFilter]);
+
+  // Synchronize geo-referenced YOLOv11 detections on Leaflet GIS map
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    const aiGroup = aiDetectionsLayerRef.current;
+    if (!map || !aiGroup) return;
+
+    aiGroup.clearLayers();
+    mapVisibleAiDetections.forEach((det) => {
+      const color = YOLO_CLASS_COLORS[det.targetClassKey] || '#0284c7';
+      const label = det.targetClassLabel || det.label;
+      const confPct = `${(Number(det.confidence || 0) * 100).toFixed(1)}%`;
+      const popupHtml =
+        `<div><strong>🤖 YOLOv11: ${label}</strong><br/>` +
+        `Confidence: <strong>${confPct}</strong><br/>` +
+        `Coords: <code>${det.geo.centerLat}, ${det.geo.centerLng}</code> (${det.geo.mode})</div>`;
+
+      if (Array.isArray(det.geo.bbox) && det.geo.bbox.length === 4) {
+        const [west, south, east, north] = det.geo.bbox;
+        L.rectangle(
+          [[south, west], [north, east]],
+          { color, weight: 2.5, fillColor: color, fillOpacity: 0.2 }
+        )
+          .bindPopup(popupHtml)
+          .addTo(aiGroup);
+      }
+
+      L.circleMarker([det.geo.centerLat, det.geo.centerLng], {
+        radius: 7,
+        color: '#ffffff',
+        weight: 2,
+        fillColor: color,
+        fillOpacity: 0.95,
+      })
+        .bindPopup(popupHtml)
+        .addTo(aiGroup);
+    });
+
+    if (activeLayers.aiDetections && !map.hasLayer(aiGroup)) {
+      map.addLayer(aiGroup);
+    }
+  }, [mapVisibleAiDetections, activeLayers.aiDetections]);
+
   // Layer toggles
   const toggleLayer = (layerKey) => {
     setActiveLayers((prev) => {
@@ -1292,6 +2070,27 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
           map.addLayer(ndviLayerRef.current);
         } else {
           map.removeLayer(ndviLayerRef.current);
+        }
+      }
+      if (layerKey === 'ndwi' && ndwiLayerRef.current) {
+        if (updated.ndwi) {
+          map.addLayer(ndwiLayerRef.current);
+        } else {
+          map.removeLayer(ndwiLayerRef.current);
+        }
+      }
+      if (layerKey === 'change' && changeLayerRef.current) {
+        if (updated.change) {
+          map.addLayer(changeLayerRef.current);
+        } else {
+          map.removeLayer(changeLayerRef.current);
+        }
+      }
+      if (layerKey === 'aiDetections' && aiDetectionsLayerRef.current) {
+        if (updated.aiDetections) {
+          map.addLayer(aiDetectionsLayerRef.current);
+        } else {
+          map.removeLayer(aiDetectionsLayerRef.current);
         }
       }
       if (layerKey === 'assets' && assetsLayerRef.current) {
@@ -1344,6 +2143,50 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
     }
   };
 
+  const captureMapViewBoundary = () => {
+    if (!mapInstanceRef.current) return;
+    const b = mapInstanceRef.current.getBounds();
+    const bbox = [
+      Number(b.getWest().toFixed(6)),
+      Number(b.getSouth().toFixed(6)),
+      Number(b.getEast().toFixed(6)),
+      Number(b.getNorth().toFixed(6)),
+    ];
+    const center = b.getCenter();
+    setSelectedBoundary({
+      name: 'Current Map Viewport Boundary',
+      code: 'VIEWPORT-BBOX',
+      geometry: null,
+      bbox,
+    });
+    setMapSpatialLoading(true);
+    Promise.all([
+      fetch(`${API_BASE}/api/gis/bbox?bbox=${encodeURIComponent(bbox.join(','))}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+      fetch(`${API_BASE}/api/gis/transform?lng=${encodeURIComponent(center.lng.toFixed(6))}&lat=${encodeURIComponent(center.lat.toFixed(6))}&src_crs=EPSG:4326&dst_crs=AUTO_UTM`)
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+    ])
+      .then(([bboxData, utmInfo]) => {
+        if (!bboxData) return;
+        const countOf = (val) => (Array.isArray(val) ? val.length : (val?.features?.length ?? 0));
+        setMapSpatialSummary({
+          mode: 'bbox',
+          label: 'Viewport BBox Spatial Query',
+          areaHectares: bboxData.envelopeAreaHectares,
+          watershedsCount: countOf(bboxData.watersheds),
+          evidenceCount: countOf(bboxData.evidencePoints),
+          aiDetectionsCount: countOf(bboxData.aiDetections),
+          utmOutput: utmInfo?.output || null,
+        });
+      })
+      .finally(() => setMapSpatialLoading(false));
+    if (onUpdateGps) {
+      onUpdateGps(`${center.lat.toFixed(4)}, ${center.lng.toFixed(4)}`);
+    }
+  };
+
   return (
     <section className="page-grid">
       <div className="panel wide map-panel">
@@ -1379,6 +2222,27 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
             onClick={() => toggleLayer('ndvi')}
           >
             🌱 Sentinel-2 NDVI {activeLayers.ndvi ? '✓' : ''}
+          </button>
+          <button
+            type="button"
+            className={`layer-toggle ${activeLayers.ndwi ? 'active' : ''}`}
+            onClick={() => toggleLayer('ndwi')}
+          >
+            💧 McFeeters NDWI {activeLayers.ndwi ? '✓' : ''}
+          </button>
+          <button
+            type="button"
+            className={`layer-toggle ${activeLayers.change ? 'active' : ''}`}
+            onClick={() => toggleLayer('change')}
+          >
+            🔥 Change Detect (ha) {activeLayers.change ? '✓' : ''}
+          </button>
+          <button
+            type="button"
+            className={`layer-toggle ${activeLayers.aiDetections ? 'active' : ''}`}
+            onClick={() => toggleLayer('aiDetections')}
+          >
+            🤖 AI Detections ({mapVisibleAiDetections.length}) {activeLayers.aiDetections ? '✓' : ''}
           </button>
           <button
             type="button"
@@ -1465,18 +2329,38 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
               <strong>{activeLat.toFixed(4)}, {activeLng.toFixed(4)}</strong>
             </div>
             <div className="gis-hud-metric">
-              <span>NDVI:</span>
+              <span>NDVI (B08/B04):</span>
               <strong style={{ color: '#4ade80' }}>
-                {eeTelemetry?.ndvi ? `+${eeTelemetry.ndvi}` : '+0.435'}
+                {ndviLoading
+                  ? 'Loading...'
+                  : ndviRaster?.ndvi?.mean != null
+                    ? `${ndviRaster.ndvi.mean >= 0 ? '+' : ''}${ndviRaster.ndvi.mean}`
+                    : eeTelemetry?.ndvi != null
+                      ? `${eeTelemetry.ndvi >= 0 ? '+' : ''}${eeTelemetry.ndvi}`
+                      : 'Unavailable'}
               </strong>
             </div>
             <div className="gis-hud-metric">
-              <span>MNDWI:</span>
-              <strong>{eeTelemetry?.mndwi !== undefined ? `${eeTelemetry.mndwi > 0 ? '+' : ''}${eeTelemetry.mndwi}` : '-0.382'}</strong>
+              <span>NDWI (B03/B08):</span>
+              <strong style={{ color: '#38bdf8' }}>
+                {ndwiLoading
+                  ? 'Loading...'
+                  : ndwiRaster?.ndwi?.mean != null
+                    ? `${ndwiRaster.ndwi.mean >= 0 ? '+' : ''}${ndwiRaster.ndwi.mean} (${ndwiRaster.waterSurfacePct}%)`
+                    : 'Unavailable'}
+              </strong>
             </div>
             <div className="gis-hud-metric">
-              <span>Elevation:</span>
-              <strong>{eeTelemetry?.elevation_meters || 450}m</strong>
+              <span>Range:</span>
+              <strong>
+                {ndviRaster?.ndvi?.min != null
+                  ? `${ndviRaster.ndvi.min}..${ndviRaster.ndvi.max}`
+                  : '—'}
+              </strong>
+            </div>
+            <div className="gis-hud-metric">
+              <span>Source:</span>
+              <strong>{ndviRaster?.acquisitionDate || 'Sentinel-2'}</strong>
             </div>
             <div style={{ marginTop: '0.2rem', paddingTop: '0.2rem', borderTop: '1px solid rgba(255,255,255,0.1)', fontSize: '0.62rem', color: '#93c5fd' }}>
               💡 Click map to set GPS
@@ -1503,26 +2387,293 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
 
 
 
-        {/* Live Earth Engine Telemetry Banner */}
+        {/* Georeferenced Sentinel-2 NDVI & McFeeters NDWI Telemetry Banner */}
         <div className="ee-telemetry-banner">
           <div className="ee-telemetry-item">
-            <span>Spectral Vegetation Index</span>
-            <strong>NDVI {eeTelemetry?.ndvi ? `+${eeTelemetry.ndvi}` : '+0.597'}</strong>
-          </div>
-          <div className="ee-telemetry-item">
-            <span>Catchment Assessment</span>
-            <strong style={{ color: '#15803d' }}>
-              {eeTelemetry?.catchment_health || 'High Vegetation Buffer'}
+            <span>Sentinel-2 NDVI (B08 / B04)</span>
+            <strong>
+              {ndviLoading
+                ? 'Computing B08/B04...'
+                : ndviRaster?.ndvi?.mean != null
+                  ? `Mean ${ndviRaster.ndvi.mean} (${ndviRaster.ndvi.min}..${ndviRaster.ndvi.max})`
+                  : 'Missing Spectral Bands'}
             </strong>
           </div>
           <div className="ee-telemetry-item">
-            <span>Water Spread (MNDWI)</span>
-            <strong>{eeTelemetry?.mndwi ? `+${eeTelemetry.mndwi}` : '+0.14'} (Retained)</strong>
+            <span>McFeeters NDWI (B03 / B08)</span>
+            <strong style={{ color: '#0284c7' }}>
+              {ndwiLoading
+                ? 'Computing B03/B08...'
+                : ndwiRaster?.ndwi?.mean != null
+                  ? `Mean ${ndwiRaster.ndwi.mean} · Water ${ndwiRaster.waterSurfacePct}%`
+                  : 'Missing Spectral Bands'}
+            </strong>
           </div>
           <div className="ee-telemetry-item">
-            <span>Digital Elevation (SRTM)</span>
-            <strong>{eeTelemetry?.elevation_meters || 302}m ASL</strong>
+            <span>Coordinates &amp; UTM (SRID 4326)</span>
+            <strong>
+              {activeLat.toFixed(4)}, {activeLng.toFixed(4)}
+              {mapSpatialSummary?.utmOutput
+                ? ` · ${mapSpatialSummary.utmOutput.crs} (${Math.round(mapSpatialSummary.utmOutput.x)}E, ${Math.round(mapSpatialSummary.utmOutput.y)}N)`
+                : ndviRaster?.acquisitionDate
+                  ? ` · ${ndviRaster.acquisitionDate}`
+                  : ''}
+            </strong>
           </div>
+          {mapSpatialSummary && (
+            <div className="ee-telemetry-item">
+              <span>PostGIS Spatial Query ({mapSpatialSummary.label})</span>
+              <strong>
+                {mapSpatialLoading
+                  ? 'Running GiST query...'
+                  : `${mapSpatialSummary.areaHectares != null ? `${mapSpatialSummary.areaHectares} ha` : 'Point'} · ${mapSpatialSummary.watershedsCount ?? 0} basin(s)` +
+                    (mapSpatialSummary.evidenceCount != null
+                      ? ` · ${mapSpatialSummary.evidenceCount} ground · ${mapSpatialSummary.aiDetectionsCount ?? 0} AI`
+                      : '')}
+              </strong>
+            </div>
+          )}
+          <div className="ee-telemetry-item">
+            <span>Spectral Overlay Opacity ({Math.round(ndviOpacity * 100)}%)</span>
+            <input
+              type="range"
+              min={0.2}
+              max={1}
+              step={0.05}
+              value={ndviOpacity}
+              onChange={(e) => setNdviOpacity(Number(e.target.value))}
+              aria-label="Spectral overlay opacity"
+              style={{ width: '100%', accentColor: '#15803d' }}
+            />
+          </div>
+        </div>
+
+        {(ndviError || ndwiError) && (
+          <div className="status-pill needs-review" style={{ marginTop: '0.6rem', padding: '0.55rem 0.9rem' }}>
+            ⚠️ {ndviError || ndwiError}
+          </div>
+        )}
+
+        <div className="sat-ndvi-meta-bar" style={{ marginTop: '0.65rem' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem', flex: 1 }}>
+            <div className="sat-legend" aria-label="Map NDVI vegetation density legend">
+              {NDVI_LEGEND_SCALE.map((cls) => (
+                <span key={cls.key}>
+                  <i style={{ background: cls.color }} />
+                  {cls.label}
+                  {ndviRaster?.vegetationDensity?.[cls.key] != null
+                    ? `: ${ndviRaster.vegetationDensity[cls.key]}%`
+                    : ''}
+                </span>
+              ))}
+            </div>
+            <div className="sat-legend" aria-label="Map McFeeters NDWI water index legend">
+              {NDWI_LEGEND_SCALE.map((cls) => (
+                <span key={cls.key}>
+                  <i style={{ background: cls.color }} />
+                  {cls.label}
+                  {ndwiRaster?.waterDistribution?.[cls.key] != null
+                    ? `: ${ndwiRaster.waterDistribution[cls.key]}%`
+                    : ''}
+                </span>
+              ))}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="gis-preset-chip"
+              disabled={ndviLoading || ndwiLoading}
+              onClick={() => fetchMapSpectralRasters(activeLat, activeLng, selectedBoundary?.bbox || null)}
+            >
+              {ndviLoading || ndwiLoading ? '⏳ Computing...' : '🛰️ Recompute NDVI / NDWI'}
+            </button>
+            {ndviRaster?.geotiffDownloadUrl && (
+              <a
+                className="gis-preset-chip"
+                style={{ textDecoration: 'none' }}
+                href={`${API_BASE}${ndviRaster.geotiffDownloadUrl}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                ⬇ NDVI GeoTIFF
+              </a>
+            )}
+            {ndwiRaster?.geotiffDownloadUrl && (
+              <a
+                className="gis-preset-chip"
+                style={{ textDecoration: 'none' }}
+                href={`${API_BASE}${ndwiRaster.geotiffDownloadUrl}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                ⬇ NDWI GeoTIFF
+              </a>
+            )}
+          </div>
+        </div>
+
+        {mapCombinedAiDetections.length > 0 && (
+          <div className="sat-acquisitions-box" style={{ marginTop: '0.75rem' }}>
+            <div className="sat-acquisitions-head">
+              <strong>🤖 Geo-Referenced YOLOv11 Detections on Map ({mapVisibleAiDetections.length})</strong>
+              <span>Filtered by environmental category</span>
+            </div>
+            <div className="yolo-filter-bar" role="group" aria-label="GIS map AI category filters">
+              <button
+                type="button"
+                className={`gis-preset-chip ${aiCategoryFilter === 'all' ? 'active' : ''}`}
+                onClick={() => onCategoryFilterChange && onCategoryFilterChange('all')}
+              >
+                All ({mapAiMetrics.geoReferencedCount})
+              </button>
+              {mapAiMetrics.categorySummaries.map((cat) => (
+                <button
+                  key={cat.key}
+                  type="button"
+                  className={`gis-preset-chip ${aiCategoryFilter === cat.key ? 'active' : ''}`}
+                  onClick={() => onCategoryFilterChange && onCategoryFilterChange(cat.key)}
+                >
+                  <i className="yolo-dot" style={{ background: cat.color }} />
+                  {cat.shortLabel} ({cat.count})
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Georeferenced Sentinel-2 Change Detection Controls & Hectare Impact Summary */}
+        <div className="sat-acquisitions-box" style={{ marginTop: '0.85rem' }}>
+          <div className="sat-acquisitions-head">
+            <strong>🔥 Environmental Change Detection (ΔNDVI &amp; ΔNDWI in Hectares)</strong>
+            <span>Metric CRS Area · SCL Cloud Masking · Seasonal Uncertainty</span>
+          </div>
+          <div style={{ display: 'flex', gap: '0.55rem', flexWrap: 'wrap', alignItems: 'center' }}>
+            <label style={{ fontSize: '0.76rem', fontWeight: 600 }}>
+              Before:
+              <input
+                type="date"
+                className="form-input"
+                style={{ marginLeft: '0.35rem', width: 'auto', display: 'inline-block' }}
+                value={changeBeforeDate}
+                onChange={(e) => setChangeBeforeDate(e.target.value)}
+              />
+            </label>
+            <label style={{ fontSize: '0.76rem', fontWeight: 600 }}>
+              After:
+              <input
+                type="date"
+                className="form-input"
+                style={{ marginLeft: '0.35rem', width: 'auto', display: 'inline-block' }}
+                value={changeAfterDate}
+                onChange={(e) => setChangeAfterDate(e.target.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className="primary-action"
+              style={{ fontSize: '0.8rem', padding: '0.45rem 0.95rem' }}
+              disabled={changeLoading}
+              onClick={() => runMapChangeDetection(activeLat, activeLng, selectedBoundary?.bbox || null)}
+            >
+              {changeLoading ? '⏳ Analyzing Bands & Hectares...' : '🔥 Detect Veg & Water Changes (ha)'}
+            </button>
+          </div>
+
+          {changeError && (
+            <div className="status-pill needs-review" style={{ padding: '0.5rem 0.85rem' }}>
+              ⚠️ {changeError}
+            </div>
+          )}
+
+          {changeRaster?.areaStats && (
+            <>
+              <div className="sat-stats-row">
+                <div className="sat-stat">
+                  <span>Valid Area Analyzed</span>
+                  <strong>{changeRaster.areaStats.validComparedHectares} ha</strong>
+                  <small>
+                    Masked/Cloud: {changeRaster.areaStats.maskedExcludedHectares} ha ({changeRaster.uncertainty?.commonValidPct}% valid)
+                  </small>
+                </div>
+                <div className="sat-stat">
+                  <span>Vegetation Δ (ha)</span>
+                  <strong>+{changeRaster.areaStats.vegetationIncreaseHectares} / −{changeRaster.areaStats.vegetationDecreaseHectares} ha</strong>
+                  <small>Net: {changeRaster.areaStats.netVegetationChangeHectares >= 0 ? '+' : ''}{changeRaster.areaStats.netVegetationChangeHectares} ha</small>
+                </div>
+                <div className="sat-stat">
+                  <span>Water Extent Δ (ha)</span>
+                  <strong>+{changeRaster.areaStats.waterGainHectares} / −{changeRaster.areaStats.waterLossHectares} ha</strong>
+                  <small>Net: {changeRaster.areaStats.netWaterChangeHectares >= 0 ? '+' : ''}{changeRaster.areaStats.netWaterChangeHectares} ha</small>
+                </div>
+                <div className="sat-stat">
+                  <span>Confidence &amp; Seasonality</span>
+                  <strong>{changeRaster.uncertainty?.confidenceLevel} ({changeRaster.uncertainty?.confidenceScore}/100)</strong>
+                  <small>{changeRaster.uncertainty?.seasonalStatus}</small>
+                </div>
+              </div>
+
+              {changeRaster.uncertainty?.warnings?.length > 0 && (
+                <div className="status-pill pending" style={{ padding: '0.5rem 0.85rem', lineHeight: 1.4 }}>
+                  ℹ️ {changeRaster.uncertainty.warnings.join(' · ')}
+                </div>
+              )}
+
+              <div className="sat-triptych-grid">
+                {changeRaster.before?.trueColorImageDataUrl && (
+                  <div className="sat-frame">
+                    <img src={changeRaster.before.trueColorImageDataUrl} alt={`Before ${changeRaster.before.acquisitionDate}`} />
+                    <div className="sat-frame-caption">
+                      <strong>Before ({changeRaster.before.acquisitionDate})</strong>
+                      <span>Cloud: {changeRaster.before.cloudCoverPct}%</span>
+                    </div>
+                  </div>
+                )}
+                {changeRaster.after?.trueColorImageDataUrl && (
+                  <div className="sat-frame">
+                    <img src={changeRaster.after.trueColorImageDataUrl} alt={`After ${changeRaster.after.acquisitionDate}`} />
+                    <div className="sat-frame-caption">
+                      <strong>After ({changeRaster.after.acquisitionDate})</strong>
+                      <span>Cloud: {changeRaster.after.cloudCoverPct}%</span>
+                    </div>
+                  </div>
+                )}
+                {changeRaster.visualizations?.classifiedChangeImageDataUrl && (
+                  <div className="sat-frame">
+                    <img src={changeRaster.visualizations.classifiedChangeImageDataUrl} alt="Classified environmental change raster" />
+                    <div className="sat-frame-caption">
+                      <strong>{changeRaster.classification}</strong>
+                      <span>CRS: {changeRaster.georeference?.metricCrs}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="sat-ndvi-meta-bar">
+                <div className="sat-legend" style={{ flex: 1 }} aria-label="Change detection legend">
+                  {CHANGE_LEGEND_SCALE.map((cls) => (
+                    <span key={cls.key}>
+                      <i style={{ background: cls.color }} />
+                      {cls.label}
+                    </span>
+                  ))}
+                </div>
+                {changeRaster.geotiffDownloadUrls && (
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                    <a className="gis-preset-chip" style={{ textDecoration: 'none' }} href={`${API_BASE}${changeRaster.geotiffDownloadUrls.classified}`} target="_blank" rel="noreferrer">
+                      ⬇ Classified GeoTIFF
+                    </a>
+                    <a className="gis-preset-chip" style={{ textDecoration: 'none' }} href={`${API_BASE}${changeRaster.geotiffDownloadUrls.ndvi}`} target="_blank" rel="noreferrer">
+                      ⬇ ΔNDVI GeoTIFF
+                    </a>
+                    <a className="gis-preset-chip" style={{ textDecoration: 'none' }} href={`${API_BASE}${changeRaster.geotiffDownloadUrls.ndwi}`} target="_blank" rel="noreferrer">
+                      ⬇ ΔNDWI GeoTIFF
+                    </a>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </div>
 
         {/* Location-Based Satellite Fetch Action Bar */}
@@ -1532,6 +2683,15 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
             <span style={{ color: '#475569' }}>Sentinel-2 L2A &amp; Esri Wayback</span>
           </div>
           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="secondary-action"
+              style={{ fontSize: '0.8rem', padding: '0.4rem 0.9rem' }}
+              onClick={captureMapViewBoundary}
+              title="Use the current visible map extent as the bounding box"
+            >
+              📐 Use Map View BBox
+            </button>
             <button
               type="button"
               className="secondary-action"
@@ -1583,6 +2743,16 @@ function MapPage({ evidenceItems, formData, onUpdateGps, onNavigate }) {
           </div>
         )}
       </div>
+
+      <SatelliteComparePanel
+        apiBase={API_BASE}
+        gps={formData?.gps}
+        onLocationChange={(newGps) => onUpdateGps && onUpdateGps(newGps)}
+        selectedBoundary={selectedBoundary}
+        onClearBoundary={() => setSelectedBoundary(null)}
+        defaultMode="single"
+        autoLoad={false}
+      />
     </section>
   );
 }
@@ -1596,6 +2766,10 @@ function AnalysisPage({
   error = '',
   onRetry = () => { },
   gps,
+  yoloRuns = [],
+  aiCategoryFilter = 'all',
+  onCategoryFilterChange,
+  onNewYoloRun,
   onUpdateGps,
 }) {
   const [liveSentinelData, setLiveSentinelData] = useState(null);
@@ -1678,6 +2852,15 @@ function AnalysisPage({
         gps={gps}
         onLocationChange={onUpdateGps}
         onSentinelTelemetry={handleSentinelTelemetry}
+      />
+
+      <YoloDetectionPanel
+        apiBase={API_BASE}
+        gps={gps}
+        externalRuns={yoloRuns}
+        externalCategoryFilter={aiCategoryFilter}
+        onCategoryFilterChange={onCategoryFilterChange}
+        onDetectionComplete={onNewYoloRun}
       />
 
       {error && !effectiveIndexData && (
