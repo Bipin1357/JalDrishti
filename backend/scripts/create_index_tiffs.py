@@ -1,112 +1,55 @@
+import sys
 from pathlib import Path
 
 import numpy as np
 import rasterio
 
-from app.services.indices import calculate_before_after
+# Ensure `backend/` is importable regardless of working directory
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
 
-
-# ---------------------------------------------------------
-# Paths
-# ---------------------------------------------------------
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-OUTPUT_DIR = PROJECT_ROOT / "data" / "results"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-
-# ---------------------------------------------------------
-# Calculate Before / After indices
-# ---------------------------------------------------------
-
-print("Calculating NDVI and NDWI...")
-
-results = calculate_before_after(
-    before_date="20250212",
-    after_date="20250222",
+from app.services.indices import (  # noqa: E402
+    calculate_before_after,
+    calculate_indices_for_period,
 )
 
-print("Calculation complete.")
+PROJECT_ROOT = BACKEND_DIR.parent
+DATA_DIR = PROJECT_ROOT / "data"
+OUTPUT_DIR = DATA_DIR / "results"
 
 
-# ---------------------------------------------------------
-# Save GeoTIFF helper
-# ---------------------------------------------------------
-
-def save_geotiff(
-    output_path: Path,
-    array: np.ndarray,
-    profile: dict,
-):
-    profile = profile.copy()
-
-    profile.update(
+def save_geotiff(output_path: Path, array: np.ndarray, profile: dict) -> None:
+    prof = profile.copy()
+    prof.update(
         driver="GTiff",
         dtype="float32",
         count=1,
         compress="deflate",
-        nodata=None,
+        nodata=-9999.0,
     )
-
-    with rasterio.open(output_path, "w", **profile) as dst:
-        dst.write(
-            array.astype(np.float32),
-            1,
-        )
-
+    with rasterio.open(output_path, "w", **prof) as dst:
+        out = np.where(np.isfinite(array), array, np.float32(-9999.0)).astype(np.float32)
+        dst.write(out, 1)
     print(f"Created: {output_path}")
 
 
-# ---------------------------------------------------------
-# Save files
-# ---------------------------------------------------------
+def main() -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    print("Calculating before/after NDVI & NDWI...")
+    summary = calculate_before_after(before_date="20250212", after_date="20250222")
+    print("Summary stats:", summary["ndvi"]["after"])
 
-save_geotiff(
-    OUTPUT_DIR / "ndvi_before.tif",
-    results["ndvi_before"],
-    results["before_profile"],
-)
+    b_idx, b_prof = calculate_indices_for_period(DATA_DIR / "before", "20250212")
+    a_idx, a_prof = calculate_indices_for_period(DATA_DIR / "after", "20250222")
 
-save_geotiff(
-    OUTPUT_DIR / "ndvi_after.tif",
-    results["ndvi_after"],
-    results["after_profile"],
-)
-
-save_geotiff(
-    OUTPUT_DIR / "ndvi_change.tif",
-    results["ndvi_change"],
-    results["after_profile"],
-)
-
-save_geotiff(
-    OUTPUT_DIR / "ndwi_before.tif",
-    results["ndwi_before"],
-    results["before_profile"],
-)
-
-save_geotiff(
-    OUTPUT_DIR / "ndwi_after.tif",
-    results["ndwi_after"],
-    results["after_profile"],
-)
-
-save_geotiff(
-    OUTPUT_DIR / "ndwi_change.tif",
-    results["ndwi_change"],
-    results["after_profile"],
-)
+    save_geotiff(OUTPUT_DIR / "ndvi_before.tif", b_idx["ndvi"], b_prof)
+    save_geotiff(OUTPUT_DIR / "ndvi_after.tif", a_idx["ndvi"], a_prof)
+    save_geotiff(OUTPUT_DIR / "ndvi_change.tif", (a_idx["ndvi"] - b_idx["ndvi"]).astype(np.float32), a_prof)
+    save_geotiff(OUTPUT_DIR / "ndwi_before.tif", b_idx["ndwi"], b_prof)
+    save_geotiff(OUTPUT_DIR / "ndwi_after.tif", a_idx["ndwi"], a_prof)
+    save_geotiff(OUTPUT_DIR / "ndwi_change.tif", (a_idx["ndwi"] - b_idx["ndwi"]).astype(np.float32), a_prof)
 
 
-# ---------------------------------------------------------
-# Final verification
-# ---------------------------------------------------------
-
-print()
-print("SUCCESS")
-print()
-print("Generated files:")
-
-for file in sorted(OUTPUT_DIR.glob("*.tif")):
-    print(f" - {file.name}")
+if __name__ == "__main__":
+    main()
