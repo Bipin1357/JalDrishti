@@ -8,11 +8,23 @@ import YoloDetectionPanel, {
   computeDetectionMetrics,
 } from './components/YoloDetectionPanel';
 
-// In development: API_BASE is '' so requests use Vite dev server proxy (:5501 -> :8000)
+// In development: API_BASE is '' so requests use Vite dev server proxy (:5501 -> :8001)
 // In production (Vercel): API_BASE uses VITE_API_BASE_URL pointing to the deployed FastAPI backend
 const API_BASE = import.meta.env.VITE_API_BASE_URL
   ? import.meta.env.VITE_API_BASE_URL.replace(/\/+$/, '')
   : '';
+
+function getOptionalAuthHeaders() {
+  try {
+    const token =
+      window.sessionStorage?.getItem('jaldrishti_auth_token') ||
+      window.localStorage?.getItem('jaldrishti_auth_token');
+    if (token) return { Authorization: `Bearer ${token}` };
+  } catch {
+    // Ignore storage unavailability
+  }
+  return {};
+}
 
 function parseGpsCoordinates(gpsStr) {
   if (!gpsStr) return [24.5748, 80.8321];
@@ -327,11 +339,13 @@ const DEFAULT_EVIDENCE = [
 // ---------------------------------------------------------------------------
 // Module-level cache prevents duplicate 10980x10980 raster processing across
 // React StrictMode double-mounts and navigation tab switches.
+let cachedIndicesKey = null;
 let cachedIndices = null;
 let indicesInFlightPromise = null;
 
-function fetchIndicesData(force = false) {
-  if (force) {
+function fetchIndicesData(lat = 24.5748, lng = 80.8321, force = false) {
+  const reqKey = `${Number(lat).toFixed(3)},${Number(lng).toFixed(3)}`;
+  if (force || cachedIndicesKey !== reqKey) {
     cachedIndices = null;
     indicesInFlightPromise = null;
   }
@@ -341,32 +355,70 @@ function fetchIndicesData(force = false) {
   }
 
   if (!indicesInFlightPromise) {
-    console.log('[fetchIndicesData] Dispatching GET to:', `${API_BASE}/api/indices/before-after`);
-    indicesInFlightPromise = fetch(`${API_BASE}/api/indices/before-after`)
-      .then(async (response) => {
-        console.log('[fetchIndicesData] Response status received:', response.status);
-        if (!response.ok) {
-          let errorDetail = '';
-          try {
-            const errJson = await response.json();
-            errorDetail = errJson.detail || errJson.message || JSON.stringify(errJson);
-          } catch {
-            errorDetail = await response.text().catch(() => '');
-          }
-          throw new Error(
-            `Backend returned HTTP ${response.status}${errorDetail ? `: ${errorDetail}` : ''}`
-          );
-        }
-        return response.json();
-      })
-      .then((data) => {
-        console.log('[fetchIndicesData] Successfully parsed JSON payload:', data);
-        cachedIndices = data;
+    const qs = new URLSearchParams({
+      lat: String(lat),
+      lng: String(lng),
+      before_date: '2020-02-15',
+      after_date: '2025-02-15',
+      provider: 'sentinel2',
+      radius_km: '1.5',
+      max_cloud: '30',
+    }).toString();
+
+    indicesInFlightPromise = Promise.all([
+      fetch(`${API_BASE}/api/ndvi/compare?${qs}`).then(async (res) => {
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(d.detail || `NDVI HTTP ${res.status}`);
+        return d;
+      }),
+      fetch(`${API_BASE}/api/ndwi/compare?${qs}`).then(async (res) => {
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(d.detail || `NDWI HTTP ${res.status}`);
+        return d;
+      }),
+    ])
+      .then(([ndviComp, ndwiComp]) => {
+        const toShape = (geo) => (geo?.height && geo?.width ? [geo.height, geo.width] : []);
+        const normalized = {
+          ndvi: {
+            before: {
+              ...(ndviComp.before?.ndvi || {}),
+              shape: toShape(ndviComp.before?.georeference),
+            },
+            after: {
+              ...(ndviComp.after?.ndvi || {}),
+              shape: toShape(ndviComp.after?.georeference),
+            },
+            change: {
+              min: null,
+              max: null,
+              mean: ndviComp.delta?.meanChange ?? null,
+              shape: toShape(ndviComp.after?.georeference),
+            },
+          },
+          ndwi: {
+            before: {
+              ...(ndwiComp.before?.ndwi || {}),
+              shape: toShape(ndwiComp.before?.georeference),
+            },
+            after: {
+              ...(ndwiComp.after?.ndwi || {}),
+              shape: toShape(ndwiComp.after?.georeference),
+            },
+            change: {
+              min: null,
+              max: null,
+              mean: ndwiComp.delta?.meanChange ?? null,
+              shape: toShape(ndwiComp.after?.georeference),
+            },
+          },
+        };
+        cachedIndicesKey = reqKey;
+        cachedIndices = normalized;
         indicesInFlightPromise = null;
-        return data;
+        return normalized;
       })
       .catch((err) => {
-        console.error('[fetchIndicesData] Request failed:', err);
         indicesInFlightPromise = null;
         throw err;
       });
@@ -379,11 +431,17 @@ export default function App() {
   const [currentPage, setCurrentPage] = useState('dashboard');
   const [evidenceList, setEvidenceList] = useState(DEFAULT_EVIDENCE);
   const [isBackendOnline, setIsBackendOnline] = useState(false);
+  const [storageStatus, setStorageStatus] = useState(null);
   const [metrics, setMetrics] = useState({
-    assetsTracked: 126,
-    cvVerifiedRate: '92%',
-    highPrioritySites: 12,
-    villagesCovered: 34,
+    assetsTracked: DEFAULT_EVIDENCE.length,
+    verifiedAssets: DEFAULT_EVIDENCE.filter((i) => i.status === 'Verified').length,
+    cvVerifiedRate: `${Math.round((DEFAULT_EVIDENCE.filter((i) => i.status === 'Verified').length / DEFAULT_EVIDENCE.length) * 100)}%`,
+    highPrioritySites: DEFAULT_EVIDENCE.filter((i) => i.risk === 'High' || i.risk === 'Medium').length,
+    villagesCovered: new Set(DEFAULT_EVIDENCE.map((i) => i.village)).size,
+    watershedsCount: 0,
+    aiDetectionsCount: 0,
+    storageObjectsCount: 0,
+    satelliteScenesCount: 0,
   });
 
   // CV Analysis state managed at root level to prevent remount wipes & ensure single in-flight fetch
@@ -392,25 +450,16 @@ export default function App() {
   const [indicesError, setIndicesError] = useState('');
 
   const loadIndices = (force = false) => {
-    console.log('[loadIndices] Starting fetch...', { force, hasCached: !!cachedIndices });
-    if (!force && cachedIndices) {
-      console.log('[loadIndices] Instant return from memory cache');
-      setIndexData(cachedIndices);
-      setIndicesLoading(false);
-      return;
-    }
-
+    const [lat, lng] = parseGpsCoordinates(formData?.gps);
     setIndicesLoading(true);
     setIndicesError('');
 
-    fetchIndicesData(force)
+    fetchIndicesData(lat, lng, force)
       .then((data) => {
-        console.log('[loadIndices] Setting indexData and indicesLoading = false');
         setIndexData(data);
         setIndicesLoading(false);
       })
       .catch((err) => {
-        console.error('[loadIndices] Error loading Sentinel-2 indices:', err);
         setIndicesError(
           err.message || 'Unable to load satellite index data. Make sure the FastAPI backend is running.'
         );
@@ -455,10 +504,11 @@ export default function App() {
         if (healthRes.ok) {
           if (isMounted) setIsBackendOnline(true);
 
-          const [evidenceRes, metricsRes, yoloDetRes] = await Promise.all([
+          const [evidenceRes, metricsRes, yoloDetRes, storageRes] = await Promise.all([
             fetch(`${API_BASE}/api/evidence`),
             fetch(`${API_BASE}/api/metrics`),
             fetch(`${API_BASE}/api/yolo/detections`),
+            fetch(`${API_BASE}/api/storage/status`),
           ]);
 
           if (evidenceRes.ok) {
@@ -478,6 +528,11 @@ export default function App() {
             if (isMounted && Array.isArray(yData?.runs)) {
               setYoloRuns(yData.runs);
             }
+          }
+
+          if (storageRes && storageRes.ok) {
+            const sData = await storageRes.json();
+            if (isMounted) setStorageStatus(sData);
           }
         } else {
           if (isMounted) setIsBackendOnline(false);
@@ -526,7 +581,7 @@ export default function App() {
       try {
         const response = await fetch(`${API_BASE}/api/evidence`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...getOptionalAuthHeaders() },
           body: JSON.stringify(submissionPayload),
         });
         if (response.ok) {
@@ -592,6 +647,8 @@ export default function App() {
       observation: '',
       photoName: '',
       photoPreview: null,
+      photoBase64: null,
+      isRejected: false,
       gps: '24.5748, 80.8321',
     });
 
@@ -619,6 +676,7 @@ export default function App() {
           <Dashboard
             evidenceItems={evidenceList}
             metrics={metrics}
+            storageStatus={storageStatus}
             gps={formData.gps}
             yoloRuns={yoloRuns}
             aiCategoryFilter={aiCategoryFilter}
@@ -666,7 +724,13 @@ export default function App() {
           />
         )}
 
-        {currentPage === 'reports' && <ReportsPage evidenceItems={evidenceList} />}
+        {currentPage === 'reports' && (
+          <ReportsPage
+            evidenceItems={evidenceList}
+            metrics={metrics}
+            storageStatus={storageStatus}
+          />
+        )}
       </main>
     </div>
   );
@@ -702,6 +766,7 @@ const CHANGE_LEGEND_SCALE = [
 function Dashboard({
   evidenceItems,
   metrics,
+  storageStatus,
   gps,
   yoloRuns = [],
   aiCategoryFilter = 'all',
@@ -794,10 +859,30 @@ function Dashboard({
       </div>
 
       <div className="metrics-grid">
-        <MetricCard label="Assets Tracked" value={metrics.assetsTracked} trend="+18 this month" />
-        <MetricCard label="CV Verified" value={metrics.cvVerifiedRate || '92%'} trend="Photo quality high" />
-        <MetricCard label="Priority Sites" value={metrics.highPrioritySites} trend="Scheduled review" />
-        <MetricCard label="Villages Covered" value={metrics.villagesCovered} trend="3 blocks mapped" />
+        <MetricCard
+          label="Assets Tracked"
+          value={metrics.assetsTracked ?? evidenceItems.length}
+          trend={`${metrics.watershedsCount || 6} PostGIS basins`}
+        />
+        <MetricCard
+          label="CV Verified"
+          value={metrics.cvVerifiedRate || '0%'}
+          trend={`${metrics.verifiedAssets ?? evidenceItems.filter((i) => i.status === 'Verified').length} verified entries`}
+        />
+        <MetricCard
+          label="Priority Sites"
+          value={metrics.highPrioritySites ?? 0}
+          trend={`${metrics.aiDetectionsCount ?? 0} geo-AI footprints`}
+        />
+        <MetricCard
+          label="Villages Covered"
+          value={metrics.villagesCovered ?? 0}
+          trend={
+            storageStatus?.configured
+              ? `${storageStatus.syncedObjectsCount ?? 0} Supabase objects`
+              : `${metrics.storageObjectsCount ?? storageStatus?.syncedObjectsCount ?? 0} synced artifacts`
+          }
+        />
       </div>
 
       <div className="panel wide">
@@ -3093,9 +3178,11 @@ function AnalysisPage({
 // ---------------------------------------------------------------------------
 // Reports Page
 // ---------------------------------------------------------------------------
-function ReportsPage({ evidenceItems }) {
+function ReportsPage({ evidenceItems, metrics, storageStatus }) {
   const verifiedCount = evidenceItems.filter((i) => i.status === 'Verified').length;
   const reviewCount = evidenceItems.filter((i) => i.status !== 'Verified').length;
+  const villageCount = new Set(evidenceItems.map((i) => i.village).filter(Boolean)).size;
+  const storedPhotosCount = evidenceItems.filter((i) => Boolean(i.photoUrl || i.storageObjectId)).length;
 
   const handlePrint = () => {
     window.print();
@@ -3108,14 +3195,15 @@ function ReportsPage({ evidenceItems }) {
         <h1>Village Watershed Inspection Report</h1>
         <p className="muted-copy">
           Official consolidated dossier generated from ground truth field evidence, automated computer vision
-          audit, and satellite vegetation recovery records.
+          audit, and Sentinel-2 spectral monitoring records.
         </p>
 
         <div className="report-card">
-          <h2>Rampur & Satna Watershed Basin Summary</h2>
+          <h2>Multi-Basin Watershed Assessment ({villageCount} Villages)</h2>
           <p>
-            Field monitoring report covering 4 critical water harvesting structures. Automated computer vision
-            inspection indicates stable spillway conditions with high water percolation efficiency.
+            Field monitoring summary across {evidenceItems.length} recorded conservation structures
+            and {metrics?.watershedsCount || 6} PostGIS catchment polygons.
+            {storageStatus ? ` Storage & DB sync: ${storageStatus.syncedObjectsCount ?? 0} artifact(s) tracked across ${storageStatus.bucketsConfigured?.length ?? 4} buckets.` : ''}
           </p>
 
           <div className="report-stats-strip">
@@ -3130,6 +3218,10 @@ function ReportsPage({ evidenceItems }) {
             <div className="report-stat-item">
               <span>Requires Visit</span>
               <strong style={{ color: '#d97706' }}>{reviewCount}</strong>
+            </div>
+            <div className="report-stat-item">
+              <span>Synced Photos</span>
+              <strong style={{ color: '#0284c7' }}>{storedPhotosCount}</strong>
             </div>
           </div>
 
@@ -3192,6 +3284,16 @@ function EvidenceTable({ items, compact = false }) {
                   <strong>{item.village}</strong>
                   {item.assetId && (
                     <div style={{ fontSize: '0.78rem', color: '#64748b' }}>{item.assetId}</div>
+                  )}
+                  {item.photoUrl && (
+                    <a
+                      href={`${API_BASE}${item.photoUrl}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ fontSize: '0.72rem', color: '#0284c7', textDecoration: 'none' }}
+                    >
+                      📎 View Synced Photo
+                    </a>
                   )}
                 </td>
                 <td>{item.assetType}</td>
