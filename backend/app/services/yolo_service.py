@@ -617,6 +617,7 @@ def map_bbox_to_geocoordinates(
         proj_ys = [affine_transform.f + px * affine_transform.d + py * affine_transform.e for px, py in zip(px_xs, px_ys)]
 
         if src_crs != CRS.from_epsg(4326):
+            # pyrefly: ignore[bad-unpacking]
             lons, lats = warp_transform(src_crs, "EPSG:4326", proj_xs, proj_ys)
         else:
             lons, lats = proj_xs, proj_ys

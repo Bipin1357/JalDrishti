@@ -51,6 +51,7 @@ def transform_coordinates(
 
     src = CRS.from_user_input(src_crs)
     if dst_crs.upper() == "AUTO_UTM":
+        # pyrefly: ignore[bad-unpacking]
         wgs_lng, wgs_lat = (
             warp_transform(src, "EPSG:4326", [lng], [lat]) if src != CRS.from_epsg(4326) else ([lng], [lat])
         )
@@ -58,6 +59,7 @@ def transform_coordinates(
     else:
         dst = CRS.from_user_input(dst_crs)
 
+    # pyrefly: ignore[bad-unpacking]
     xs, ys = warp_transform(src, dst, [float(lng)], [float(lat)])
     unit = "metre" if dst.is_projected else "degree"
     return {
@@ -78,6 +80,7 @@ def compute_utm_polygon_area_hectares(ring: List[List[float]]) -> float:
     avg_lat = sum(lats[:-1]) / max(1, len(lats) - 1)
     avg_lng = sum(lngs[:-1]) / max(1, len(lngs) - 1)
     utm = _utm_crs_for_point(avg_lat, avg_lng)
+    # pyrefly: ignore[bad-unpacking]
     xs, ys = warp_transform("EPSG:4326", utm, lngs, lats)
 
     shoelace = 0.0
