@@ -305,3 +305,84 @@ RETURNS JSONB AS $$
         ORDER BY e.created_at DESC
     ) sub;
 $$ LANGUAGE sql STABLE;
+
+-- ----------------------------------------------------------------------------
+-- 5. Geo-Referenced AI Detections Table & Spatial Functions (Migration 002)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.ai_detections (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    class_id INTEGER NOT NULL,
+    class_key TEXT,
+    label TEXT NOT NULL,
+    confidence DOUBLE PRECISION NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    center_lat DOUBLE PRECISION NOT NULL,
+    center_lng DOUBLE PRECISION NOT NULL,
+    bbox_wgs84 DOUBLE PRECISION[],
+    pixel_bbox DOUBLE PRECISION[],
+    georeference_mode TEXT DEFAULT 'point_geotag',
+    source_type TEXT DEFAULT 'uploaded_image',
+    area_hectares DOUBLE PRECISION DEFAULT 0.0,
+    geom GEOMETRY(Geometry, 4326) NOT NULL,
+    watershed_code TEXT REFERENCES public.watersheds(code) ON DELETE SET NULL,
+    detected_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_detections_geom
+    ON public.ai_detections
+    USING GIST (geom);
+
+CREATE OR REPLACE FUNCTION public.trg_ai_detections_sync()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.bbox_wgs84 IS NOT NULL AND array_length(NEW.bbox_wgs84, 1) = 4 THEN
+        NEW.geom := ST_MakeEnvelope(NEW.bbox_wgs84[1], NEW.bbox_wgs84[2], NEW.bbox_wgs84[3], NEW.bbox_wgs84[4], 4326);
+        NEW.area_hectares := ROUND((ST_Area(NEW.geom::geography) / 10000.0)::numeric, 4);
+    ELSE
+        NEW.geom := ST_SetSRID(ST_MakePoint(NEW.center_lng, NEW.center_lat), 4326);
+        NEW.area_hectares := 0.0;
+    END IF;
+    SELECT w.code INTO NEW.watershed_code
+    FROM public.watersheds w
+    WHERE ST_Intersects(w.geom, NEW.geom)
+    LIMIT 1;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS ai_detections_sync_trigger ON public.ai_detections;
+CREATE TRIGGER ai_detections_sync_trigger
+    BEFORE INSERT OR UPDATE OF center_lat, center_lng, bbox_wgs84 ON public.ai_detections
+    FOR EACH ROW
+    EXECUTE FUNCTION public.trg_ai_detections_sync();
+
+CREATE OR REPLACE FUNCTION public.jaldrishti_ai_detections_geojson()
+RETURNS JSONB AS $$
+    SELECT jsonb_build_object(
+        'type', 'FeatureCollection',
+        'features', COALESCE(jsonb_agg(feature), '[]'::jsonb)
+    )
+    FROM (
+        SELECT jsonb_build_object(
+            'type', 'Feature',
+            'id', d.id,
+            'geometry', ST_AsGeoJSON(d.geom)::jsonb,
+            'properties', jsonb_build_object(
+                'id', d.id,
+                'runId', d.run_id,
+                'classId', d.class_id,
+                'targetClassKey', d.class_key,
+                'label', d.label,
+                'confidence', d.confidence,
+                'centerLat', d.center_lat,
+                'centerLng', d.center_lng,
+                'areaHectares', d.area_hectares,
+                'watershedCode', d.watershed_code,
+                'sourceType', d.source_type,
+                'detectedAt', d.detected_at
+            )
+        ) AS feature
+        FROM public.ai_detections d
+        ORDER BY d.detected_at DESC
+    ) sub;
+$$ LANGUAGE sql STABLE;
