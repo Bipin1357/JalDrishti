@@ -386,3 +386,94 @@ RETURNS JSONB AS $$
         ORDER BY d.detected_at DESC
     ) sub;
 $$ LANGUAGE sql STABLE;
+
+-- =========================================================================
+-- 6. Supabase Storage Buckets, Metadata Sync, Analytics & RLS (Migration 003)
+-- Note: Canonical versioned DDL lives in backend/db/migrations/003_supabase_storage_and_analytics.up.sql
+-- =========================================================================
+
+CREATE TABLE IF NOT EXISTS public.storage_objects (
+    id TEXT PRIMARY KEY,
+    bucket_id TEXT NOT NULL CHECK (
+        bucket_id IN ('satellite-imagery', 'evidence-uploads', 'processed-rasters', 'detection-outputs', 'satellite-data')
+    ),
+    object_path TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+    byte_size BIGINT NOT NULL DEFAULT 0 CHECK (byte_size >= 0),
+    sha256 TEXT,
+    upload_status TEXT NOT NULL DEFAULT 'uploaded' CHECK (upload_status IN ('pending', 'uploaded', 'failed', 'deleted')),
+    watershed_code TEXT REFERENCES public.watersheds(code) ON DELETE SET NULL,
+    owner_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (bucket_id, object_path)
+);
+
+CREATE TABLE IF NOT EXISTS public.satellite_scenes (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    scene_id TEXT NOT NULL,
+    acquisition_date DATE NOT NULL,
+    cloud_cover_pct DOUBLE PRECISION CHECK (cloud_cover_pct >= 0.0 AND cloud_cover_pct <= 100.0),
+    resolution_m DOUBLE PRECISION CHECK (resolution_m > 0.0),
+    lat DOUBLE PRECISION NOT NULL,
+    lng DOUBLE PRECISION NOT NULL,
+    bbox_wgs84 DOUBLE PRECISION[] NOT NULL CHECK (array_length(bbox_wgs84, 1) = 4),
+    geom GEOMETRY(Polygon, 4326),
+    watershed_code TEXT REFERENCES public.watersheds(code) ON DELETE SET NULL,
+    storage_object_id TEXT REFERENCES public.storage_objects(id) ON DELETE SET NULL,
+    owner_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (provider, scene_id)
+);
+
+CREATE TABLE IF NOT EXISTS public.spectral_index_results (
+    id TEXT PRIMARY KEY,
+    index_type TEXT NOT NULL CHECK (index_type IN ('ndvi', 'ndwi')),
+    formula TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    acquisition_date DATE,
+    lat DOUBLE PRECISION NOT NULL,
+    lng DOUBLE PRECISION NOT NULL,
+    bbox_wgs84 DOUBLE PRECISION[],
+    geom GEOMETRY(Geometry, 4326),
+    mean_value DOUBLE PRECISION CHECK (mean_value >= -1.0 AND mean_value <= 1.0),
+    min_value DOUBLE PRECISION CHECK (min_value >= -1.0 AND min_value <= 1.0),
+    max_value DOUBLE PRECISION CHECK (max_value >= -1.0 AND max_value <= 1.0),
+    std_value DOUBLE PRECISION CHECK (std_value >= 0.0),
+    water_surface_pct DOUBLE PRECISION CHECK (water_surface_pct >= 0.0 AND water_surface_pct <= 100.0),
+    summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+    scene_id TEXT REFERENCES public.satellite_scenes(id) ON DELETE SET NULL,
+    watershed_code TEXT REFERENCES public.watersheds(code) ON DELETE SET NULL,
+    raster_storage_id TEXT REFERENCES public.storage_objects(id) ON DELETE SET NULL,
+    overlay_storage_id TEXT REFERENCES public.storage_objects(id) ON DELETE SET NULL,
+    owner_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.change_detection_results (
+    id TEXT PRIMARY KEY,
+    before_date DATE NOT NULL,
+    after_date DATE NOT NULL,
+    provider TEXT NOT NULL,
+    lat DOUBLE PRECISION NOT NULL,
+    lng DOUBLE PRECISION NOT NULL,
+    bbox_wgs84 DOUBLE PRECISION[],
+    geom GEOMETRY(Geometry, 4326),
+    classification TEXT NOT NULL,
+    valid_compared_hectares DOUBLE PRECISION DEFAULT 0.0 CHECK (valid_compared_hectares >= 0.0),
+    veg_increase_ha DOUBLE PRECISION DEFAULT 0.0 CHECK (veg_increase_ha >= 0.0),
+    veg_decrease_ha DOUBLE PRECISION DEFAULT 0.0 CHECK (veg_decrease_ha >= 0.0),
+    water_gain_ha DOUBLE PRECISION DEFAULT 0.0 CHECK (water_gain_ha >= 0.0),
+    water_loss_ha DOUBLE PRECISION DEFAULT 0.0 CHECK (water_loss_ha >= 0.0),
+    area_stats JSONB NOT NULL DEFAULT '{}'::jsonb,
+    uncertainty JSONB NOT NULL DEFAULT '{}'::jsonb,
+    watershed_code TEXT REFERENCES public.watersheds(code) ON DELETE SET NULL,
+    classified_raster_storage_id TEXT REFERENCES public.storage_objects(id) ON DELETE SET NULL,
+    ndvi_raster_storage_id TEXT REFERENCES public.storage_objects(id) ON DELETE SET NULL,
+    ndwi_raster_storage_id TEXT REFERENCES public.storage_objects(id) ON DELETE SET NULL,
+    owner_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
