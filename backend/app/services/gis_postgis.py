@@ -414,9 +414,11 @@ def get_gis_status() -> Dict[str, Any]:
 
 def persist_evidence_point(record: Dict[str, Any]) -> bool:
     """
-    Persist a newly submitted evidence point into PostGIS (`public.evidence_points`)
-    when Supabase is configured. Returns True if persisted remotely, False otherwise.
+    Ensure the evidence record is synced in the active spatial registry and persist
+    into PostGIS (`public.evidence_points`) when Supabase is configured.
     """
+    if record.get("id") and all(r.get("id") != record["id"] for r in _evidence_registry):
+        _evidence_registry.insert(0, record)
     if supabase is None:
         return False
     coords = parse_gps_string(record.get("gps"))
@@ -437,7 +439,10 @@ def persist_evidence_point(record: Dict[str, Any]) -> bool:
         "date_label": record.get("date", ""),
         "quality_score": int(record.get("qualityScore", 90)),
         "cv_confidence": float(record.get("cvConfidence", 0.92)),
+        "storage_object_id": record.get("storageObjectId"),
+        "owner_user_id": record.get("ownerUserId"),
     }
+    payload = {k: v for k, v in payload.items() if v is not None}
     try:
         supabase.table("evidence_points").upsert(payload).execute()
         return True
@@ -762,6 +767,8 @@ def persist_ai_detection_records(run_record: Dict[str, Any]) -> int:
                     "pixel_bbox": det.get("bbox"),
                     "georeference_mode": spatial_entry["georeferenceMode"],
                     "source_type": spatial_entry["sourceType"],
+                    **({"storage_object_id": run_record["storageObjectId"]} if run_record.get("storageObjectId") else {}),
+                    **({"owner_user_id": run_record["ownerUserId"]} if run_record.get("ownerUserId") else {}),
                 }).execute()
             except Exception:
                 pass

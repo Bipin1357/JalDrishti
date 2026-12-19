@@ -225,6 +225,30 @@ def search_scenes_post(req: SatelliteLocationRequest):
         raise HTTPException(status_code=502, detail=f"Satellite scene search failed: {str(exc)}")
 
 
+def _sync_scene_to_supabase(scene: Dict[str, Any]) -> None:
+    try:
+        try:
+            from app.services.supabase_db import persist_satellite_scene_record
+        except ImportError:
+            from backend.app.services.supabase_db import persist_satellite_scene_record
+        loc = scene.get("coordinates") or {}
+        if loc.get("lat") is not None and loc.get("lng") is not None and scene.get("bbox"):
+            persist_satellite_scene_record(
+                provider=scene.get("provider", "copernicus_cdse"),
+                scene_id=str(scene.get("sceneId") or f"{scene.get('provider')}_{scene.get('acquisitionDate')}"),
+                acquisition_date=str(scene.get("acquisitionDate") or ""),
+                lat=float(loc["lat"]),
+                lng=float(loc["lng"]),
+                bbox=scene["bbox"],
+                cloud_cover_pct=scene.get("cloudCoverPct"),
+                resolution_m=scene.get("resolutionMeters"),
+                preview_image_base64=scene.get("imageDataUrl"),
+                metadata=scene.get("metadata"),
+            )
+    except Exception:
+        pass
+
+
 @router.get(
     "/fetch",
     response_model=SatelliteImageResponse,
@@ -253,7 +277,7 @@ def fetch_location_satellite_image(
 ):
     """Fetch a single location-based satellite image conforming to the canonical schema."""
     try:
-        return fetch_satellite_image(
+        scene = fetch_satellite_image(
             provider=provider,
             lat=lat,
             lng=lng,
@@ -266,6 +290,8 @@ def fetch_location_satellite_image(
             resolution_m=resolution_m,
             zoom=zoom,
         )
+        _sync_scene_to_supabase(scene)
+        return scene
     except SatelliteProviderError as prov_err:
         _raise_http_for_provider_error(prov_err)
     except Exception as exc:
@@ -280,7 +306,7 @@ def fetch_location_satellite_image(
 def fetch_location_satellite_image_post(req: SatelliteLocationRequest):
     """Fetch satellite imagery using coordinates, bbox, or a GeoJSON Polygon/MultiPolygon boundary."""
     try:
-        return fetch_satellite_image(
+        scene = fetch_satellite_image(
             provider=req.provider,
             lat=req.lat,
             lng=req.lng,
@@ -294,6 +320,8 @@ def fetch_location_satellite_image_post(req: SatelliteLocationRequest):
             resolution_m=req.resolution_m,
             zoom=req.zoom,
         )
+        _sync_scene_to_supabase(scene)
+        return scene
     except SatelliteProviderError as prov_err:
         _raise_http_for_provider_error(prov_err)
     except Exception as exc:

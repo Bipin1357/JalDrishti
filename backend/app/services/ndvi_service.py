@@ -772,6 +772,26 @@ def analyze_location_ndvi(
     )
     _ndvi_cache[key] = (now_ts, payload)
     _geotiff_cache[key] = (now_ts, geotiff_bytes)
+    try:
+        try:
+            from app.services.supabase_db import persist_spectral_index_record
+        except ImportError:
+            from backend.app.services.supabase_db import persist_spectral_index_record
+        persist_spectral_index_record(
+            index_type="ndvi",
+            formula=payload.get("formula", "NDVI = (B08 - B04) / (B08 + B04)"),
+            provider=payload.get("provider", provider),
+            acquisition_date=payload.get("acquisitionDate"),
+            lat=query.lat,
+            lng=query.lng,
+            bbox=payload.get("georeference", {}).get("bbox") or list(query.bbox),
+            stats=payload.get("ndvi", {}),
+            summary={"vegetationDensity": payload.get("vegetationDensity"), "catchmentHealth": payload.get("catchmentHealth")},
+            raster_bytes=geotiff_bytes,
+            overlay_image_base64=payload.get("ndviImageDataUrl"),
+        )
+    except Exception:
+        pass
     return payload
 
 

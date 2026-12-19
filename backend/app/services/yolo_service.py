@@ -959,9 +959,14 @@ class YoloDetectionManager:
 
         try:
             try:
+                from app.services.supabase_db import persist_yolo_detection_artifact
                 from app.services.gis_postgis import persist_ai_detection_records
             except ImportError:
+                from backend.app.services.supabase_db import persist_yolo_detection_artifact
                 from backend.app.services.gis_postgis import persist_ai_detection_records
+            artifact = persist_yolo_detection_artifact(run_record=run_record)
+            if artifact:
+                run_record["storageObjectId"] = artifact.get("id")
             persist_ai_detection_records(run_record)
         except Exception:
             pass

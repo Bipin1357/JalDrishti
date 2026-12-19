@@ -805,6 +805,25 @@ def analyze_environmental_change(
         },
     }
     _change_cache[cache_key] = (now_ts, payload)
+    try:
+        try:
+            from app.services.supabase_db import persist_change_detection_record
+        except ImportError:
+            from backend.app.services.supabase_db import persist_change_detection_record
+        persist_change_detection_record(
+            before_date=b_scene["acquisitionDate"],
+            after_date=a_scene["acquisitionDate"],
+            provider="sentinel2",
+            lat=q_before.lat,
+            lng=q_before.lng,
+            bbox=list(q_before.bbox),
+            classification=res.get("classification", "Change Detection"),
+            area_stats=res.get("areaStats", {}),
+            uncertainty=res.get("uncertainty", {}),
+            classified_raster_bytes=geotiffs.get("classified"),
+        )
+    except Exception:
+        pass
     return payload
 
 
