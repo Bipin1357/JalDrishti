@@ -146,8 +146,11 @@ def load_raster_bands(
     scene_date: Optional[str] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
     """
-    Load B03, B04 and B08 as float32 NumPy arrays.
+    Load B03, B04 and B08 as float32 NumPy arrays with nodata masked as NaN,
+    verifying spatial CRS/transform alignment and resolution compatibility.
     """
+    from rasterio.enums import Resampling
+    from rasterio.warp import reproject
 
     band_files = locate_band_files(
         folder_path,
@@ -155,31 +158,113 @@ def load_raster_bands(
     )
 
     bands: Dict[str, np.ndarray] = {}
-    profile: Dict[str, Any] = {}
+    profiles: Dict[str, Dict[str, Any]] = {}
 
     for band_name, file_path in band_files.items():
-
         with rasterio.open(file_path) as src:
-
             data = src.read(1).astype(np.float32)
-
+            nd = src.nodata
+            if nd is not None:
+                if np.isnan(nd):
+                    data[np.isnan(data)] = np.nan
+                else:
+                    data[data == float(nd)] = np.nan
+            # Sentinel-2 L1C/L2A JP2 stores 0 as official nodata pixel
+            data[data <= 0] = np.nan
             bands[band_name] = data
+            profiles[band_name] = src.profile.copy()
 
-            if not profile:
-                profile = src.profile.copy()
+    ref_band = "B04" if "B04" in profiles else next(iter(profiles))
+    ref_profile = profiles[ref_band]
+    ref_crs = ref_profile.get("crs")
+    ref_transform = ref_profile.get("transform")
+    ref_shape = bands[ref_band].shape
 
-    # Make sure all arrays have the same dimensions
-    shapes = {
-        band_name: array.shape
-        for band_name, array in bands.items()
-    }
+    for band_name, arr in list(bands.items()):
+        prof = profiles[band_name]
+        if (
+            arr.shape == ref_shape
+            and prof.get("crs") == ref_crs
+            and prof.get("transform") == ref_transform
+        ):
+            continue
 
-    if len(set(shapes.values())) != 1:
+        if ref_transform is not None and prof.get("transform") is not None:
+            ref_res = max(abs(ref_transform.a), abs(ref_transform.e))
+            band_res = max(abs(prof["transform"].a), abs(prof["transform"].e))
+            if ref_res > 0 and band_res > 0:
+                ratio = max(ref_res / band_res, band_res / ref_res)
+                if ratio > 6.0:
+                    raise ValueError(
+                        f"Incompatible spatial resolution between {ref_band} ({ref_res:.2f}) and {band_name} ({band_res:.2f})."
+                    )
+
+        aligned = np.full(ref_shape, np.nan, dtype=np.float32)
+        reproject(
+            source=arr,
+            destination=aligned,
+            src_transform=prof["transform"],
+            src_crs=prof["crs"],
+            src_nodata=np.nan,
+            dst_transform=ref_transform,
+            dst_crs=ref_crs,
+            dst_nodata=np.nan,
+            resampling=Resampling.bilinear,
+        )
+        bands[band_name] = aligned
+
+    return bands, ref_profile
+
+
+def _compute_normalized_difference(
+    band_pos: np.ndarray,
+    band_neg: np.ndarray,
+    *,
+    pos_label: str,
+    neg_label: str,
+    nodata_mask: Optional[np.ndarray] = None,
+    pos_nodata: Optional[float] = None,
+    neg_nodata: Optional[float] = None,
+    clamp_range: Tuple[float, float] = (-1.0, 1.0),
+    fill_value: float = float("nan"),
+) -> np.ndarray:
+    """Compute (band_pos - band_neg) / (band_pos + band_neg) with nodata, zero-denom, and range clamping."""
+    pos = np.asarray(band_pos, dtype=np.float32)
+    neg = np.asarray(band_neg, dtype=np.float32)
+
+    if pos.shape != neg.shape:
         raise ValueError(
-            f"Band dimensions do not match: {shapes}"
+            f"Spatially misaligned {pos_label} {pos.shape} and {neg_label} {neg.shape} arrays."
         )
 
-    return bands, profile
+    valid = np.isfinite(pos) & np.isfinite(neg)
+
+    if nodata_mask is not None:
+        mask_arr = np.asarray(nodata_mask, dtype=bool)
+        if mask_arr.shape != pos.shape:
+            raise ValueError(
+                f"nodata_mask shape {mask_arr.shape} does not match band shape {pos.shape}."
+            )
+        valid &= ~mask_arr
+
+    if pos_nodata is not None and not np.isnan(pos_nodata):
+        valid &= pos != np.float32(pos_nodata)
+    if neg_nodata is not None and not np.isnan(neg_nodata):
+        valid &= neg != np.float32(neg_nodata)
+
+    numerator = pos - neg
+    denominator = pos + neg
+
+    valid &= np.abs(denominator) > 1e-12
+    valid &= ~((pos < 0.0) & (neg < 0.0))
+
+    result = np.full(pos.shape, fill_value, dtype=np.float32)
+    if np.any(valid):
+        raw = numerator[valid] / denominator[valid]
+        low, high = clamp_range
+        result[valid] = np.clip(raw, low, high).astype(np.float32)
+
+    return result
 
 
 # ---------------------------------------------------------
@@ -189,65 +274,62 @@ def load_raster_bands(
 def calculate_ndvi(
     b04: np.ndarray,
     b08: np.ndarray,
+    nodata_mask: Optional[np.ndarray] = None,
+    red_nodata: Optional[float] = None,
+    nir_nodata: Optional[float] = None,
+    clamp_range: Tuple[float, float] = (-1.0, 1.0),
+    fill_value: float = float("nan"),
 ) -> np.ndarray:
     """
-    NDVI = (NIR - Red) / (NIR + Red)
+    Calculate Normalized Difference Vegetation Index:
+        NDVI = (NIR - Red) / (NIR + Red)
 
-    Sentinel-2:
-        B04 = Red
-        B08 = NIR
+    Sentinel-2: b04 = B04 (Red, 10m), b08 = B08 (NIR, 10m).
     """
-
-    numerator = b08 - b04
-    denominator = b08 + b04
-
-    ndvi = np.zeros_like(
-        denominator,
-        dtype=np.float32,
+    return _compute_normalized_difference(
+        b08,
+        b04,
+        pos_label="B08",
+        neg_label="B04",
+        nodata_mask=nodata_mask,
+        pos_nodata=nir_nodata,
+        neg_nodata=red_nodata,
+        clamp_range=clamp_range,
+        fill_value=fill_value,
     )
-
-    np.divide(
-        numerator,
-        denominator,
-        out=ndvi,
-        where=denominator != 0,
-    )
-
-    return ndvi
 
 
 # ---------------------------------------------------------
-# NDWI
+# NDWI (McFeeters 1996)
 # ---------------------------------------------------------
 
 def calculate_ndwi(
     b03: np.ndarray,
     b08: np.ndarray,
+    nodata_mask: Optional[np.ndarray] = None,
+    green_nodata: Optional[float] = None,
+    nir_nodata: Optional[float] = None,
+    clamp_range: Tuple[float, float] = (-1.0, 1.0),
+    fill_value: float = float("nan"),
 ) -> np.ndarray:
     """
-    NDWI = (Green - NIR) / (Green + NIR)
+    Calculate McFeeters Normalized Difference Water Index:
+        NDWI = (Green - NIR) / (Green + NIR)
 
-    Sentinel-2:
-        B03 = Green
-        B08 = NIR
+    Sentinel-2: b03 = B03 (Green, 10m), b08 = B08 (NIR, 10m).
+    Distinct from Xu MNDWI which substitutes SWIR (B11, 20m) for NIR (B08).
     """
-
-    numerator = b03 - b08
-    denominator = b03 + b08
-
-    ndwi = np.zeros_like(
-        denominator,
-        dtype=np.float32,
+    return _compute_normalized_difference(
+        b03,
+        b08,
+        pos_label="B03",
+        neg_label="B08",
+        nodata_mask=nodata_mask,
+        pos_nodata=green_nodata,
+        neg_nodata=nir_nodata,
+        clamp_range=clamp_range,
+        fill_value=fill_value,
     )
-
-    np.divide(
-        numerator,
-        denominator,
-        out=ndwi,
-        where=denominator != 0,
-    )
-
-    return ndwi
 
 
 # ---------------------------------------------------------
@@ -445,6 +527,22 @@ def calculate_before_after(
              rasterio.open(after_band_files["B04"]) as a_b04, \
              rasterio.open(after_band_files["B08"]) as a_b08:
 
+            if b_b03.shape != b_b08.shape or b_b03.crs != b_b08.crs or b_b03.transform != b_b08.transform:
+                raise ValueError(
+                    "Before Sentinel-2 B03 and B08 bands are spatially misaligned."
+                )
+            if a_b03.shape != a_b08.shape or a_b03.crs != a_b08.crs or a_b03.transform != a_b08.transform:
+                raise ValueError(
+                    "After Sentinel-2 B03 and B08 bands are spatially misaligned."
+                )
+            if b_b04.shape != b_b08.shape or b_b04.crs != b_b08.crs or b_b04.transform != b_b08.transform:
+                raise ValueError(
+                    "Before Sentinel-2 B04 and B08 bands are spatially misaligned."
+                )
+            if a_b04.shape != a_b08.shape or a_b04.crs != a_b08.crs or a_b04.transform != a_b08.transform:
+                raise ValueError(
+                    "After Sentinel-2 B04 and B08 bands are spatially misaligned."
+                )
             if b_b04.shape != a_b04.shape:
                 raise ValueError(
                     f"Before raster shape {b_b04.shape} does not match "
@@ -479,12 +577,40 @@ def calculate_before_after(
                 ab04 = a_b04.read(1, window=window).astype(np.float32)
                 ab08 = a_b08.read(1, window=window).astype(np.float32)
 
-                # 2. Calculate window NDVI and NDWI using exact formulas and zero-denominator handling
-                b_ndvi = calculate_ndvi(b04=bb04, b08=bb08)
-                b_ndwi = calculate_ndwi(b03=bb03, b08=bb08)
+                # 2. Calculate window NDVI and NDWI with nodata & zero-denominator safety
+                b_nd_mask = (bb04 <= 0) | (bb08 <= 0)
+                a_nd_mask = (ab04 <= 0) | (ab08 <= 0)
+                b_ndwi_mask = (bb03 <= 0) | (bb08 <= 0)
+                a_ndwi_mask = (ab03 <= 0) | (ab08 <= 0)
+                b_ndvi = calculate_ndvi(
+                    b04=bb04,
+                    b08=bb08,
+                    nodata_mask=b_nd_mask,
+                    red_nodata=b_b04.nodata,
+                    nir_nodata=b_b08.nodata,
+                )
+                b_ndwi = calculate_ndwi(
+                    b03=bb03,
+                    b08=bb08,
+                    nodata_mask=b_ndwi_mask,
+                    green_nodata=b_b03.nodata,
+                    nir_nodata=b_b08.nodata,
+                )
 
-                a_ndvi = calculate_ndvi(b04=ab04, b08=ab08)
-                a_ndwi = calculate_ndwi(b03=ab03, b08=ab08)
+                a_ndvi = calculate_ndvi(
+                    b04=ab04,
+                    b08=ab08,
+                    nodata_mask=a_nd_mask,
+                    red_nodata=a_b04.nodata,
+                    nir_nodata=a_b08.nodata,
+                )
+                a_ndwi = calculate_ndwi(
+                    b03=ab03,
+                    b08=ab08,
+                    nodata_mask=a_ndwi_mask,
+                    green_nodata=a_b03.nodata,
+                    nir_nodata=a_b08.nodata,
+                )
 
                 # 3. Calculate window change
                 ch_ndvi = (a_ndvi - b_ndvi).astype(np.float32)
