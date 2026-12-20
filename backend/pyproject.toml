@@ -1,9 +1,15 @@
 [project]
 name = "backend"
 version = "0.1.0"
-requires-python = ">=3.14"
+requires-python = ">=3.11"
 dependencies = [
-    "fastapi[standard]>=0.141.1",
-    "python-dotenv>=1.2.3",
-    "supabase>=2.31.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "python-dotenv>=1.0.1",
+    "supabase>=2.10.0",
+    "numpy>=1.26.0,<3.0.0",
+    "rasterio>=1.4.0",
+    "opencv-python-headless>=4.10.0",
+    "requests>=2.32.0",
+    "earthengine-api>=1.0.0",
 ]
