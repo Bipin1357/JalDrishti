@@ -1,6 +1,8 @@
 import os
 import sys
 import datetime
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, List
 from fastapi import FastAPI, Header, HTTPException
@@ -25,10 +27,37 @@ from .api.storage import router as storage_router
 from .services.gis_postgis import parse_gps_string, persist_evidence_point, register_evidence_store
 from .services.supabase_db import persist_evidence_photo_to_storage
 
+def _init_earth_engine_bg() -> None:
+    try:
+        import ee
+        proj = os.getenv("EE_PROJECT_ID", DEFAULT_EE_PROJECT).strip() or DEFAULT_EE_PROJECT
+        ee.Initialize(project=proj)
+        ee_state["initialized"] = True
+        ee_state["project"] = proj
+        ee_state["status"] = "connected"
+        ee_state["message"] = f"Connected to Google Earth Engine project '{proj}'."
+    except Exception as ee_err:
+        ee_state["status"] = "offline"
+        ee_state["message"] = f"Earth Engine idle: {str(ee_err)[:100]}"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    t = threading.Thread(target=_init_earth_engine_bg, daemon=True)
+    t.start()
+    yield
+    try:
+        from .services.yolo_service import yolo_manager
+        yolo_manager.release()
+    except Exception:
+        pass
+
+
 app = FastAPI(
     title="JalDrishti - Integrated Watershed Monitoring API",
     description="Backend API for geo-coded field evidence verification, computer vision diagnostics, and watershed analytics.",
-    version="1.1.0"
+    version="1.1.0",
+    lifespan=lifespan,
 )
 
 # ---------------------------------------------------------------------------
@@ -607,22 +636,6 @@ ee_state = {
 }
 
 ee_cache = {}
-
-# Initialize Earth Engine with the user's project ID
-try:
-    import os
-    import ee
-    proj = os.getenv("EE_PROJECT_ID", DEFAULT_EE_PROJECT).strip() or DEFAULT_EE_PROJECT
-    ee.Initialize(project=proj)
-    ee_state["initialized"] = True
-    ee_state["project"] = proj
-    ee_state["status"] = "connected"
-    ee_state["message"] = f"Connected to Google Earth Engine project '{proj}'."
-    print(f"✓ [GEE] Authenticated successfully with project: {proj}")
-except Exception as ee_err:
-    ee_state["status"] = "offline"
-    ee_state["message"] = f"Earth Engine idle: {str(ee_err)[:100]}"
-    print(f"⚠️ [GEE] Initialization notice: {ee_err}")
 
 
 @app.get("/api/earthengine/status")
